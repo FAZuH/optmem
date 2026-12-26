@@ -8,7 +8,7 @@ use std::{
 use optmem::{
     Config, ConfigKey, OptMem,
     settings::AppSettings,
-    storage::{FileStorage, MemoryStorage},
+    storage::{MemoryStorage, SqliteStorage},
 };
 
 fn cli(home: &Path) -> Command {
@@ -34,7 +34,7 @@ fn load_is_read_only_and_initialization_writes_an_idempotent_user_config() {
     assert!(!config_path.exists());
     assert!(!config_path.parent().unwrap().exists());
     assert_eq!(settings.storage_dir(Some(&dir)).unwrap(), dir);
-    FileStorage::initialize(&dir).unwrap();
+    SqliteStorage::initialize(&dir).unwrap();
     let settings = settings.initialize(&dir, &Config::default()).unwrap();
     let before = fs::read(&config_path).unwrap();
     let values: toml::Value = toml::from_str(std::str::from_utf8(&before).unwrap()).unwrap();
@@ -73,7 +73,7 @@ fn user_settings_are_authoritative_and_resets_do_not_restore_legacy_overrides() 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.toml");
     let dir = temp.path().join("memory");
-    let old = OptMem::new(FileStorage::initialize(&dir).unwrap());
+    let old = OptMem::new(SqliteStorage::initialize(&dir).unwrap());
     old.configure(&[(ConfigKey::EntryChars, Some(50))]).unwrap();
     let settings = AppSettings::load(Some(path.clone())).unwrap();
     assert_eq!(settings.memory_config(&dir).unwrap().entry_chars, 50);
@@ -85,7 +85,7 @@ fn user_settings_are_authoritative_and_resets_do_not_restore_legacy_overrides() 
     let settings = settings.update(&["ENTRY_CHARS=".into()], None).unwrap();
     assert_eq!(settings.memory_config(&dir).unwrap().entry_chars, 280);
     assert_eq!(old.config().unwrap().entry_chars, 50);
-    fs::write(dir.join("config"), "ENTRY_CHARS=999\n").unwrap();
+    old.configure(&[(ConfigKey::EntryChars, Some(60))]).unwrap();
     assert_eq!(
         AppSettings::load(Some(path))
             .unwrap()
@@ -214,7 +214,7 @@ fn xdg_homes_and_plain_followup_commands_work_from_the_config() {
     let initialized = command().arg("init").output().unwrap();
     assert!(initialized.status.success());
     assert!(config_home.join("optmem/config.toml").exists());
-    assert!(data_home.join("optmem/memory/LOG.txt").exists());
+    assert!(data_home.join("optmem/memory/optmem.db").exists());
     let edited = command()
         .args(["config", "entry_chars=12"])
         .output()
@@ -288,40 +288,36 @@ fn relative_xdg_variables_are_ignored_and_profiles_override_environment() {
 fn legacy_identity_and_limits_are_adopted_without_rewriting_memory() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".optmem/memory");
-    let memory = OptMem::new(FileStorage::initialize(&dir).unwrap());
-    memory
-        .note(
-            chrono::NaiveDate::from_ymd_opt(2026, 10, 7).unwrap(),
-            "old original",
-        )
-        .unwrap();
-    memory
-        .configure(&[(ConfigKey::EntryChars, Some(24))])
-        .unwrap();
-    let log = fs::read(dir.join("LOG.txt")).unwrap();
-    let old_config = fs::read(dir.join("config")).unwrap();
-    let init = cli(home.path()).arg("init").output().unwrap();
-    assert!(
-        init.status.success(),
-        "{}",
-        String::from_utf8_lossy(&init.stderr)
-    );
-    assert!(text(&init).contains("Found"));
+    fs::create_dir_all(&dir).unwrap();
+    let mut log = b"#0 2026-10-07 old original".to_vec();
+    log.resize(319, b' ');
+    log.push(b'\n');
+    fs::write(dir.join("LOG.txt"), &log).unwrap();
+    fs::write(dir.join("config"), "ENTRY_CHARS=24\n").unwrap();
+    let run = |command: &str| {
+        let result = cli(home.path()).arg(command).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        text(&result)
+    };
+
+    run("migrate");
+    assert!(run("init").contains("Found"));
+
     let path = home.path().join(".config/optmem/config.toml");
     let settings = AppSettings::load(Some(path.clone())).unwrap();
     assert_eq!(settings.storage_dir(None).unwrap(), dir);
     assert_eq!(settings.memory_config(&dir).unwrap().entry_chars, 24);
     assert_eq!(fs::read(dir.join("LOG.txt")).unwrap(), log);
-    assert_eq!(fs::read(dir.join("config")).unwrap(), old_config);
-    let first_config = fs::read(&path).unwrap();
-    assert!(
-        cli(home.path())
-            .arg("init")
-            .output()
-            .unwrap()
-            .status
-            .success()
+    assert_eq!(
+        fs::read_to_string(dir.join("config")).unwrap(),
+        "ENTRY_CHARS=24\n"
     );
+    let first_config = fs::read(&path).unwrap();
+    run("init");
     assert_eq!(fs::read(&path).unwrap(), first_config);
     assert!(!home.path().join(".local/share/optmem/memory").exists());
 }
@@ -357,7 +353,7 @@ fn configuring_storage_does_not_create_an_identity_and_relative_paths_are_stable
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(dir.join("LOG.txt").exists());
+    assert!(dir.join("optmem.db").exists());
     let other = temp.path().join("another-memory");
     let setting = format!("storage_dir={}", other.display());
     let result = cli(temp.path())
@@ -375,8 +371,8 @@ fn ambiguous_legacy_and_xdg_identities_can_be_resolved_by_config() {
     let home = tempfile::tempdir().unwrap();
     let legacy = home.path().join(".optmem/memory");
     let modern = home.path().join(".local/share/optmem/memory");
-    FileStorage::initialize(&legacy).unwrap();
-    FileStorage::initialize(&modern).unwrap();
+    SqliteStorage::initialize(&legacy).unwrap();
+    SqliteStorage::initialize(&modern).unwrap();
     let refused = cli(home.path()).arg("wake").output().unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("Both legacy and XDG"));

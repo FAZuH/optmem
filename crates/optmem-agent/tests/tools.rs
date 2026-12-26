@@ -6,7 +6,7 @@ use std::sync::{
 use chrono::NaiveDate;
 use optmem::{
     Error, OptMem,
-    storage::{FileStorage, MemoryStorage, Storage, StorageTransaction},
+    storage::{MemoryStorage, SqliteStorage, Storage, StorageTransaction},
 };
 use optmem_agent::{
     CallToolRequestParams, CallToolResult, MemoryTools, Tool, ToolPolicy,
@@ -386,15 +386,13 @@ fn tools_work_with_dynamic_storage_and_concurrent_bindings() {
 #[test]
 fn corrupt_summary_exposes_a_recoverable_id_not_a_protocol_error() {
     let temp = tempfile::tempdir().unwrap();
-    let memory = Arc::new(OptMem::new(FileStorage::initialize(temp.path()).unwrap()));
+    let memory = Arc::new(OptMem::new(SqliteStorage::initialize(temp.path()).unwrap()));
     memory.note(day(), "first").unwrap();
     memory.note(day(), "second").unwrap();
-    memory
-        .submit_summary("0-1".parse().unwrap(), "summary")
-        .unwrap();
-    let mut corrupt = vec![b' '; 288];
-    corrupt[287] = b'\n';
-    std::fs::write(temp.path().join("TREE/2"), corrupt).unwrap();
+    // The engine rejects a blank summary, so damage the store beneath it.
+    let mut tx = memory.storage().transaction().unwrap();
+    tx.append_summary("0-1".parse().unwrap(), " ").unwrap();
+    tx.commit().unwrap();
     let tools = MemoryTools::new(memory);
     let result = call(&tools, "memory_zoom", json!({"block": "0-3"}));
     assert_eq!(result.is_error, Some(true));

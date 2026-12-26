@@ -1,6 +1,6 @@
 use std::{fs, path::Path, process::Command};
 
-use optmem::{settings::AppSettings, storage::FileStorage};
+use optmem::{settings::AppSettings, storage::SqliteStorage};
 
 fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_memo"));
@@ -75,7 +75,7 @@ fn every_update_refreshes_the_markdown_snapshot() {
     let text = fs::read_to_string(&snapshot).unwrap();
     assert!(text.contains("Snapshots are rewritten after each note"));
 
-    FileStorage::open(&memory).unwrap();
+    SqliteStorage::open(&memory).unwrap();
     run(&["config", "instruction_path=../instructions/MEMORY.md"]);
     let shown = cli(&home)
         .env("OPTMEM_CONFIG", &config)

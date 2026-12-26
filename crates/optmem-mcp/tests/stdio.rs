@@ -9,6 +9,12 @@ use tokio::{
     time::timeout,
 };
 
+fn stored_notes(dir: &std::path::Path) -> u64 {
+    optmem::OptMem::new(optmem::storage::SqliteStorage::open(dir).unwrap())
+        .len()
+        .unwrap()
+}
+
 fn request(name: &str, args: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name.to_owned()).with_arguments(args.as_object().unwrap().clone())
 }
@@ -88,7 +94,7 @@ async fn real_stdio_process_initializes_persists_and_reopens() {
         0
     );
     close(client, child).await;
-    assert_eq!(std::fs::metadata(dir.join("LOG.txt")).unwrap().len(), 320);
+    assert_eq!(stored_notes(&dir), 1);
     let (client, child) = connect(&["--memory-dir", path]).await;
     let wake = client
         .call_tool(request("memory_wake", json!({})))
@@ -119,12 +125,15 @@ async fn missing_identity_and_bad_config_fail_without_protocol_stdout() {
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("--init"));
     assert!(!dir.exists());
-    optmem::storage::FileStorage::initialize(&dir).unwrap();
-    std::fs::write(dir.join("config"), "ENTRY_CHARS=999\n").unwrap();
+    optmem::storage::SqliteStorage::initialize(&dir).unwrap();
+    let config = temp.path().join("config.toml");
+    std::fs::write(&config, "entry_chars = 999\n").unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"))
         .env_remove("OPTMEM_CONFIG")
         .env("XDG_CONFIG_HOME", temp.path().join(".test-config"))
         .env("XDG_DATA_HOME", temp.path().join(".test-data"))
+        .arg("--config")
+        .arg(&config)
         .arg("--memory-dir")
         .arg(&dir)
         .stdin(Stdio::null())
@@ -133,7 +142,28 @@ async fn missing_identity_and_bad_config_fail_without_protocol_stdout() {
         .unwrap();
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("config line 1"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("config.toml"));
+}
+
+#[tokio::test]
+async fn an_unmigrated_store_is_refused_even_with_init() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("LOG.txt"), "").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"))
+        .env_remove("OPTMEM_CONFIG")
+        .env("XDG_CONFIG_HOME", temp.path().join(".test-config"))
+        .env("XDG_DATA_HOME", temp.path().join(".test-data"))
+        .arg("--init")
+        .arg("--memory-dir")
+        .arg(temp.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("memo migrate"));
+    assert!(!temp.path().join("optmem.db").exists());
 }
 
 #[tokio::test]
@@ -204,7 +234,7 @@ async fn server_uses_user_config_storage_and_byte_limit_without_directory_argume
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config.toml");
     let memory = temp.path().join("selected-memory");
-    optmem::storage::FileStorage::initialize(&memory).unwrap();
+    optmem::storage::SqliteStorage::initialize(&memory).unwrap();
     let settings = optmem::settings::AppSettings::load(Some(config.clone())).unwrap();
     settings
         .initialize(
@@ -230,9 +260,5 @@ async fn server_uses_user_config_storage_and_byte_limit_without_directory_argume
         .unwrap();
     assert_eq!(accepted.is_error, Some(false));
     close(client, child).await;
-    assert_eq!(
-        std::fs::metadata(memory.join("LOG.txt")).unwrap().len(),
-        320
-    );
-    assert!(!memory.join("config").exists());
+    assert_eq!(stored_notes(&memory), 1);
 }

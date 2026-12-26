@@ -6,6 +6,10 @@ use std::{
     time::Duration,
 };
 
+use optmem::{
+    OptMem,
+    storage::{SqliteStorage, Storage},
+};
 use optmem_agent::CallToolRequestParams;
 use rmcp::{
     RoleClient, ServiceExt,
@@ -433,6 +437,37 @@ async fn interrupt_exits_while_a_client_is_connected() {
 #[tokio::test]
 async fn terminate_exits_while_a_client_is_connected() {
     assert_signal_stops_a_connected_server("-TERM").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminate_exits_while_a_call_waits_for_a_busy_database() {
+    let mut server = start_with_token(&[]).await;
+    let client = connect(server.addr).await;
+    let memory = server.root.path().join("memory");
+    let storage = SqliteStorage::open(&memory).unwrap();
+    let held = storage.transaction().unwrap();
+    let args = json!({"text": "never acknowledged"});
+    let note = client.call_tool(
+        CallToolRequestParams::new("memory_note").with_arguments(args.as_object().unwrap().clone()),
+    );
+    tokio::pin!(note);
+    assert!(
+        timeout(Duration::from_millis(500), &mut note)
+            .await
+            .is_err(),
+        "the note did not wait for the lock"
+    );
+
+    signal(&server, "-TERM").await;
+    let status = timeout(Duration::from_secs(10), server.child.wait())
+        .await
+        .expect("a call waiting for the database blocked shutdown")
+        .unwrap();
+
+    assert!(status.success(), "{status}");
+    drop(held);
+    assert_eq!(OptMem::new(storage).len().unwrap(), 0);
 }
 
 #[cfg(unix)]

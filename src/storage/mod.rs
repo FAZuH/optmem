@@ -1,21 +1,26 @@
 //! Backend contract. Algorithms depend only on these logical records, never on files.
 //!
 //! A transaction is an exclusive, consistent view across entries, summaries and config.
-//! It lasts until its guard is dropped. This is a locking scope, not a rollback journal:
-//! writes must be durable when they return; errors may leave earlier completed writes.
+//! It lasts until it is committed or dropped. `commit` persists every write made in it,
+//! durably by the time it returns; dropping it without `commit` persists none of them.
+//! A transaction in which a write failed must not commit a part of what it wrote.
 //! Implementations must serialize transactions across all handles to the same store.
 //! Raw IDs are contiguous and immutable; each summary level is a dense prefix in block
 //! order. Missing summaries return `None`; corrupt records and I/O failures are errors.
 //! The engine validates all input before calling write methods. Direct callers of
 //! these low-level methods are responsible for the same date, text and range checks.
 
-mod file;
+mod legacy;
 mod memory;
+mod sqlite;
 
-use crate::{Block, ConfigOverrides, Memory, NewMemory, Result};
+use std::path::Path;
 
-pub use file::{FileStorage, LOG_RECORD_BYTES, TREE_RECORD_BYTES};
+use crate::{Block, ConfigOverrides, Memory, NewMemory, Result, error::io};
+
 pub use memory::MemoryStorage;
+pub(crate) use sqlite::stored_config;
+pub use sqlite::{DATABASE_FILE, Migration, SqliteStorage};
 
 /// Object-safe storage interface, usable as `Box<dyn Storage>` or `Arc<dyn Storage>`.
 pub trait Storage: Send + Sync {
@@ -36,6 +41,8 @@ pub trait StorageTransaction {
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()>;
     fn read_config(&mut self) -> Result<ConfigOverrides>;
     fn write_config(&mut self, overrides: &ConfigOverrides) -> Result<()>;
+    /// Persist this transaction's writes, all or none.
+    fn commit(self: Box<Self>) -> Result<()>;
 }
 
 impl<T: Storage + ?Sized> Storage for Box<T> {
@@ -48,6 +55,16 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
     fn transaction(&self) -> Result<Box<dyn StorageTransaction + '_>> {
         (**self).transaction()
     }
+}
+
+/// Whether a directory holds a memory, in the current format or one to migrate.
+pub(crate) fn holds_memory(dir: &Path) -> Result<bool> {
+    for name in [DATABASE_FILE, legacy::LOG_FILE] {
+        if dir.join(name).try_exists().map_err(|e| io(dir, e))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn check_level(size: u64) -> Result<()> {

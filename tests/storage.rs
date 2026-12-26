@@ -1,0 +1,387 @@
+use std::{fs, io::Cursor, path::Path, time::Duration};
+
+use chrono::NaiveDate;
+use optmem::{
+    Block, ConfigKey, ConfigOverrides, Error, NewMemory, OptMem,
+    storage::{DATABASE_FILE, MemoryStorage, SqliteStorage, Storage},
+};
+
+fn day() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 10, 7).unwrap()
+}
+fn block(id: &str) -> Block {
+    id.parse().unwrap()
+}
+fn entry(text: &str) -> NewMemory {
+    NewMemory {
+        date: day(),
+        text: text.into(),
+    }
+}
+fn store(dir: &Path) -> OptMem<SqliteStorage> {
+    OptMem::new(SqliteStorage::initialize(dir).unwrap())
+}
+/// A second, independent connection for inspecting or damaging the database.
+fn database(dir: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.join(DATABASE_FILE)).unwrap()
+}
+fn settle(memory: &OptMem<SqliteStorage>) {
+    while let Some(request) = memory.next_compression(None).unwrap() {
+        memory.submit_summary(request.block, "settled").unwrap();
+    }
+}
+
+#[test]
+fn missing_identity_is_not_silently_created() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("typo");
+
+    assert!(matches!(
+        SqliteStorage::open(&missing),
+        Err(Error::MissingStore(_))
+    ));
+    assert!(matches!(
+        SqliteStorage::open(temp.path()),
+        Err(Error::MissingStore(_))
+    ));
+
+    assert!(!missing.exists());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn notes_summaries_and_sizes_survive_reopening() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    memory.note(day(), "reunião com João").unwrap();
+    memory.note(day(), "second note").unwrap();
+    memory
+        .submit_summary(block("0-1"), "summary of both")
+        .unwrap();
+    memory
+        .configure(&[(ConfigKey::WakeLines, Some(7))])
+        .unwrap();
+    drop(memory);
+
+    let reopened = OptMem::new(SqliteStorage::open(temp.path()).unwrap());
+
+    assert_eq!(
+        reopened.recall("João").unwrap().entries[0].to_string(),
+        "#0 2026-10-07 reunião com João"
+    );
+    assert_eq!(
+        reopened.zoom(block("0-3")).unwrap()[0].to_string(),
+        "#0-1 summary of both"
+    );
+    assert_eq!(reopened.config().unwrap().wake_lines, 7);
+    let mode: String = database(temp.path())
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+}
+
+#[test]
+fn init_is_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    memory.note(day(), "kept").unwrap();
+
+    SqliteStorage::initialize(temp.path()).unwrap();
+
+    assert_eq!(memory.len().unwrap(), 1);
+}
+
+fn write_everything_without_commit(storage: &dyn Storage) {
+    let mut tx = storage.transaction().unwrap();
+    tx.append_entries(&[entry("one"), entry("two")]).unwrap();
+    tx.append_summary(block("0-1"), "both").unwrap();
+    tx.write_config(&ConfigOverrides::from([(ConfigKey::WakeLines, 3)]))
+        .unwrap();
+    assert_eq!(tx.entry_count().unwrap(), 2);
+}
+
+fn assert_untouched_after_drop(storage: &dyn Storage) {
+    {
+        let mut tx = storage.transaction().unwrap();
+        tx.append_entries(&[entry("first"), entry("second")])
+            .unwrap();
+        tx.append_summary(block("0-1"), "committed").unwrap();
+        tx.commit().unwrap();
+    }
+    {
+        let mut tx = storage.transaction().unwrap();
+        tx.truncate_summaries(2, 0).unwrap();
+        tx.append_entries(&[entry("third"), entry("fourth")])
+            .unwrap();
+        tx.append_summary(block("0-1"), "replaced").unwrap();
+        tx.append_summary(block("2-3"), "new").unwrap();
+        tx.write_config(&ConfigOverrides::from([(ConfigKey::WakeLines, 3)]))
+            .unwrap();
+    }
+
+    let mut tx = storage.transaction().unwrap();
+    assert_eq!(tx.entry_count().unwrap(), 2);
+    assert_eq!(tx.summary_count(2).unwrap(), 1);
+    assert_eq!(tx.read_summary(block("0-1")).unwrap().unwrap(), "committed");
+    assert_eq!(tx.read_config().unwrap(), ConfigOverrides::new());
+}
+
+#[test]
+fn an_uncommitted_write_leaves_nothing_in_the_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::initialize(temp.path()).unwrap();
+    write_everything_without_commit(&storage);
+    drop(storage);
+
+    let memory = OptMem::new(SqliteStorage::open(temp.path()).unwrap());
+
+    assert_eq!(memory.len().unwrap(), 0);
+    assert_eq!(memory.config_overrides().unwrap(), ConfigOverrides::new());
+}
+
+#[test]
+fn dropping_without_commit_rolls_back_every_kind_of_write() {
+    let temp = tempfile::tempdir().unwrap();
+    assert_untouched_after_drop(&SqliteStorage::initialize(temp.path()).unwrap());
+    assert_untouched_after_drop(&MemoryStorage::new());
+}
+
+fn fail_on_note(dir: &Path, action: &str) {
+    database(dir)
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail BEFORE INSERT ON notes WHEN new.text = 'boom'
+             BEGIN SELECT RAISE({action}, 'disk on fire'); END;"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn an_import_failing_midway_leaves_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    memory.note(day(), "before the import").unwrap();
+    fail_on_note(temp.path(), "ABORT");
+
+    let error = memory
+        .import(Cursor::new(
+            "2026-10-07 one\n2026-10-07 two\n2026-10-07 boom\n",
+        ))
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("disk on fire"), "{error}");
+    assert_eq!(memory.len().unwrap(), 1);
+}
+
+#[test]
+fn a_transaction_with_a_failed_write_cannot_commit_part_of_it() {
+    // ABORT keeps the SQL transaction open; ROLLBACK ends it underneath us, after
+    // which a naive writer would persist each later statement on its own.
+    for action in ["ABORT", "ROLLBACK"] {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = SqliteStorage::initialize(temp.path()).unwrap();
+        fail_on_note(temp.path(), action);
+        let mut tx = storage.transaction().unwrap();
+        tx.append_entries(&[entry("one")]).unwrap();
+        assert!(tx.append_entries(&[entry("two"), entry("boom")]).is_err());
+
+        let later = tx.append_entries(&[entry("three")]);
+        let committed = tx.commit();
+
+        assert!(committed.is_err(), "{action}: {later:?}");
+        assert_eq!(OptMem::new(storage).len().unwrap(), 0, "{action}");
+    }
+}
+
+#[test]
+fn a_busy_database_is_waited_for() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    let other = database(temp.path());
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    std::thread::scope(|scope| {
+        let note = scope.spawn(|| memory.note(day(), "waited my turn"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!note.is_finished());
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(note.join().unwrap().unwrap().id, 0);
+    });
+}
+
+#[test]
+fn separate_handles_serialize_and_keep_ids_contiguous() {
+    let temp = tempfile::tempdir().unwrap();
+    drop(store(temp.path()));
+
+    std::thread::scope(|scope| {
+        for writer in 0..8 {
+            let dir = temp.path();
+            scope.spawn(move || {
+                let memory = OptMem::new(SqliteStorage::open(dir).unwrap());
+                for i in 0..10 {
+                    memory.note(day(), &format!("writer {writer} {i}")).unwrap();
+                }
+            });
+        }
+    });
+
+    let ids: Vec<_> = store(temp.path())
+        .recall("writer")
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(ids, (0..80).collect::<Vec<_>>());
+}
+
+#[test]
+fn forget_never_touches_notes() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    for i in 0..8 {
+        memory.note(day(), &format!("item {i}")).unwrap();
+    }
+    settle(&memory);
+    let notes = memory.recall("").unwrap();
+
+    memory.forget(block("2-3")).unwrap();
+
+    assert_eq!(memory.recall("").unwrap(), notes);
+    let mut tx = memory.storage().transaction().unwrap();
+    assert_eq!(
+        [2, 4, 8].map(|size| tx.summary_count(size).unwrap()),
+        [1, 0, 0]
+    );
+}
+
+#[test]
+fn a_blank_summary_reports_a_recoverable_block() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    for i in 0..4 {
+        memory.note(day(), &format!("item {i}")).unwrap();
+    }
+    settle(&memory);
+    memory
+        .configure(&[(ConfigKey::WakeLines, Some(2))])
+        .unwrap();
+    database(temp.path())
+        .execute(
+            "UPDATE summaries SET text = '  ' WHERE size = 2 AND lo = 0",
+            [],
+        )
+        .unwrap();
+
+    let error = memory.wake(1, None).unwrap_err();
+
+    assert!(matches!(error, Error::CorruptSummary { block: b, .. } if b == block("0-1")));
+    assert!(error.to_string().contains("forget 0-1"));
+    memory.forget(block("0-1")).unwrap();
+    settle(&memory);
+    assert!(memory.wake(1, None).is_ok());
+}
+
+#[test]
+fn a_missing_note_is_reported_as_corrupt() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    for text in ["one", "two", "three"] {
+        memory.note(day(), text).unwrap();
+    }
+    database(temp.path())
+        .execute("DELETE FROM notes WHERE id = 1", [])
+        .unwrap();
+
+    assert!(matches!(
+        memory.recall(""),
+        Err(Error::CorruptLog { id: 1, .. })
+    ));
+}
+
+#[test]
+fn corrupt_half_prevents_large_summary_submission() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    for i in 0..32 {
+        memory.note(day(), &format!("item {i}")).unwrap();
+    }
+    while memory.next_compression(None).unwrap().unwrap().block != block("0-31") {
+        let next = memory.next_compression(None).unwrap().unwrap().block;
+        memory.submit_summary(next, "settled").unwrap();
+    }
+    database(temp.path())
+        .execute("UPDATE summaries SET text = '' WHERE size = 16", [])
+        .unwrap();
+
+    assert!(matches!(
+        memory.next_compression(None),
+        Err(Error::CorruptSummary { .. })
+    ));
+    assert!(matches!(
+        memory.submit_summary(block("0-31"), "bad parent"),
+        Err(Error::CorruptSummary { .. })
+    ));
+    let mut tx = memory.storage().transaction().unwrap();
+    assert_eq!(tx.summary_count(32).unwrap(), 0);
+}
+
+#[test]
+fn bad_stored_config_names_the_database_and_blocks_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    database(temp.path())
+        .execute(
+            "INSERT INTO config (store, name, value) VALUES ('', 'ENTRY_CHARS', 999)",
+            [],
+        )
+        .unwrap();
+
+    let error = memory.config().unwrap_err().to_string();
+
+    assert!(error.contains(DATABASE_FILE), "{error}");
+    assert!(memory.note(day(), "test").is_err());
+    assert_eq!(memory.len().unwrap(), 0);
+}
+
+#[test]
+fn backend_rejects_overwrite_and_skipped_summary_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::initialize(temp.path()).unwrap();
+    let mut tx = storage.transaction().unwrap();
+    assert!(tx.append_summary(block("2-3"), "skip").is_err());
+    drop(tx);
+    let mut tx = storage.transaction().unwrap();
+    tx.append_summary(block("0-1"), "original").unwrap();
+    assert!(tx.append_summary(block("0-1"), "overwrite").is_err());
+    assert_eq!(tx.read_summary(block("0-1")).unwrap().unwrap(), "original");
+}
+
+#[test]
+fn a_database_this_version_cannot_read_is_refused_and_left_alone() {
+    let newer = tempfile::tempdir().unwrap();
+    drop(store(newer.path()));
+    database(newer.path())
+        .pragma_update(None, "user_version", 2)
+        .unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    database(foreign.path())
+        .execute_batch("CREATE TABLE recipes (name TEXT)")
+        .unwrap();
+    let garbage = tempfile::tempdir().unwrap();
+    fs::write(
+        garbage.path().join(DATABASE_FILE),
+        "not a database".repeat(100),
+    )
+    .unwrap();
+
+    for dir in [newer.path(), foreign.path(), garbage.path()] {
+        let before = fs::read(dir.join(DATABASE_FILE)).unwrap();
+        for result in [SqliteStorage::open(dir), SqliteStorage::initialize(dir)] {
+            let error = result.expect_err("refused");
+            assert!(matches!(error, Error::Storage(_)), "{error}");
+        }
+        assert_eq!(fs::read(dir.join(DATABASE_FILE)).unwrap(), before);
+    }
+}

@@ -14,6 +14,10 @@ pub enum Error {
     },
     #[error("No memory at {0}. Create it with init, or point MEMORY_DIR at an existing store.")]
     MissingStore(PathBuf),
+    #[error(
+        "{0} holds a memory in the old format (LOG.txt) that is not in optmem.db. Convert it with: memo migrate (with --memory-dir {0} if that is not your configured store)."
+    )]
+    Unmigrated(PathBuf),
     #[error("{0}")]
     Invalid(String),
     #[error("The summary of #{block} is {reason}. Recover with: forget {block}")]

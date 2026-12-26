@@ -17,7 +17,7 @@ use xdg::BaseDirectories;
 use crate::{
     Config, ConfigKey, ConfigOverrides, Error, Result,
     error::io,
-    storage::{FileStorage, Storage},
+    storage::{holds_memory, stored_config},
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -153,16 +153,8 @@ impl AppSettings {
             && let Some(home) = &self.home
         {
             let legacy = home.join(".optmem/memory");
-            if legacy
-                .join("LOG.txt")
-                .try_exists()
-                .map_err(|e| io(&legacy, e))?
-            {
-                if default
-                    .join("LOG.txt")
-                    .try_exists()
-                    .map_err(|e| io(&default, e))?
-                {
+            if holds_memory(&legacy)? {
+                if holds_memory(&default)? {
                     return Err(Error::Invalid("Both legacy and XDG memories exist. Set storage_dir or --memory-dir explicitly; no identity was selected.".into()));
                 }
                 return Ok(legacy);
@@ -188,24 +180,18 @@ impl AppSettings {
         }
     }
 
-    /// Once a user config exists it is authoritative. Legacy store sizes are read
-    /// only before that point, then copied to the new user config on init/update.
+    /// Once a user config exists it is authoritative. Sizes kept with the memory,
+    /// such as those migration carried over, are read only before that point, then
+    /// copied to the new user config on init/update.
     pub fn memory_config(&self, dir: &Path) -> Result<Config> {
         if self.exists {
             return self.config();
         }
-        if dir
-            .join("config")
-            .try_exists()
-            .map_err(|e| io(dir.join("config"), e))?
-        {
-            return Config::from_overrides(&FileStorage::open(dir)?.transaction()?.read_config()?);
-        }
-        Ok(Config::default())
+        Config::from_overrides(&stored_config(dir)?.unwrap_or_default())
     }
 
     /// Persist the selected identity after explicit initialization, preserving
-    /// existing user settings and preserving the memory's legacy files byte-for-byte.
+    /// existing user settings and leaving the memory untouched.
     pub fn initialize(&self, dir: &Path, config: &Config) -> Result<Self> {
         self.modify(|values, exists| {
             if !exists {

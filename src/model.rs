@@ -188,7 +188,7 @@ impl ConfigKey {
         }
         if self == Self::EntryChars && value > 280 {
             return Err(Error::Invalid(
-                "ENTRY_CHARS is at most 280: a memory has to fit the fixed-width records.".into(),
+                "ENTRY_CHARS is at most 280: a memory is one short line.".into(),
             ));
         }
         Ok(())
