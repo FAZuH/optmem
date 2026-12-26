@@ -19,7 +19,7 @@ use std::path::Path;
 use crate::{Block, ConfigOverrides, Memory, NewMemory, Result, error::io};
 
 pub use memory::MemoryStorage;
-pub(crate) use sqlite::stored_config;
+pub(crate) use sqlite::stored_config_in;
 pub use sqlite::{DATABASE_FILE, Migration, SqliteStorage};
 
 /// Object-safe storage interface, usable as `Box<dyn Storage>` or `Arc<dyn Storage>`.

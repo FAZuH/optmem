@@ -425,6 +425,7 @@ fn memo(home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env_remove("OPTMEM_CONFIG")
         .env_remove("MEMORY_DIR")
+        .env_remove("OPTMEM_STORE")
         .env_remove("OPTMEM_INSTRUCTION_PATH")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")

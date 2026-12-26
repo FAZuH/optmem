@@ -15,11 +15,24 @@ fn stored_notes(dir: &std::path::Path) -> u64 {
         .unwrap()
 }
 
+fn stored_notes_in(dir: &std::path::Path, store: &str) -> u64 {
+    optmem::OptMem::new(optmem::storage::SqliteStorage::open_store(dir, store).unwrap())
+        .len()
+        .unwrap()
+}
+
 fn request(name: &str, args: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name.to_owned()).with_arguments(args.as_object().unwrap().clone())
 }
 
 async fn connect(args: &[&str]) -> (RunningService<RoleClient, ()>, Child) {
+    connect_with_env(args, &[]).await
+}
+
+async fn connect_with_env(
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (RunningService<RoleClient, ()>, Child) {
     let isolation = args
         .windows(2)
         .find_map(|pair| match pair[0] {
@@ -33,18 +46,22 @@ async fn connect(args: &[&str]) -> (RunningService<RoleClient, ()>, Child) {
             _ => None,
         })
         .expect("tests must select an isolated directory or config");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"));
+    command
         .args(args)
         .env_remove("MEMORY_DIR")
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", isolation.join(".test-config"))
         .env("XDG_DATA_HOME", isolation.join(".test-data"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
     let transport = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
     let client = timeout(Duration::from_secs(5), ().serve(transport))
         .await
@@ -113,6 +130,7 @@ async fn missing_identity_and_bad_config_fail_without_protocol_stdout() {
     let dir = temp.path().join("missing");
     let result = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"))
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", temp.path().join(".test-config"))
         .env("XDG_DATA_HOME", temp.path().join(".test-data"))
         .arg("--memory-dir")
@@ -130,6 +148,7 @@ async fn missing_identity_and_bad_config_fail_without_protocol_stdout() {
     std::fs::write(&config, "entry_chars = 999\n").unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"))
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", temp.path().join(".test-config"))
         .env("XDG_DATA_HOME", temp.path().join(".test-data"))
         .arg("--config")
@@ -151,6 +170,7 @@ async fn an_unmigrated_store_is_refused_even_with_init() {
     std::fs::write(temp.path().join("LOG.txt"), "").unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"))
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", temp.path().join(".test-config"))
         .env("XDG_DATA_HOME", temp.path().join(".test-data"))
         .arg("--init")
@@ -187,6 +207,8 @@ async fn cli_read_only_and_forget_flags_apply_to_the_real_catalog() {
     );
     close(client, child).await;
     let conflicting = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"))
+        .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .args(["--read-only", "--allow-forget"])
         .output()
         .await
@@ -261,4 +283,86 @@ async fn server_uses_user_config_storage_and_byte_limit_without_directory_argume
     assert_eq!(accepted.is_error, Some(false));
     close(client, child).await;
     assert_eq!(stored_notes(&memory), 1);
+}
+
+#[tokio::test]
+async fn store_flag_and_env_select_named_stores_over_stdio() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    let path = dir.to_str().unwrap();
+
+    let (client, child) = connect(&["--memory-dir", path, "--init", "--store", "team/work"]).await;
+    let result = client
+        .call_tool(request("memory_note", json!({"text": "work only"})))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false));
+    close(client, child).await;
+    assert_eq!(stored_notes(&dir), 0);
+    assert_eq!(stored_notes_in(&dir, "team/work"), 1);
+
+    let (client, child) = connect(&["--memory-dir", path, "--store", "team/work"]).await;
+    let wake = client
+        .call_tool(request("memory_wake", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        wake.structured_content.as_ref().unwrap()["result"]["entries"][0]["memory"]["text"],
+        "work only"
+    );
+    close(client, child).await;
+
+    let env_dir = temp.path().join("env memory");
+    let env_path = env_dir.to_str().unwrap();
+    let (client, child) = connect_with_env(
+        &["--memory-dir", env_path, "--init"],
+        &[("OPTMEM_STORE", "env-store")],
+    )
+    .await;
+    let result = client
+        .call_tool(request("memory_note", json!({"text": "env only"})))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false));
+    close(client, child).await;
+    assert_eq!(stored_notes(&env_dir), 0);
+    assert_eq!(stored_notes_in(&env_dir, "env-store"), 1);
+}
+
+#[tokio::test]
+async fn stdio_named_store_uses_its_stored_config_without_user_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    let default = optmem::OptMem::new(optmem::storage::SqliteStorage::initialize(&dir).unwrap());
+    default
+        .configure(&[(optmem::ConfigKey::EntryChars, Some(20))])
+        .unwrap();
+    let work = optmem::OptMem::new(
+        optmem::storage::SqliteStorage::initialize_store(&dir, "work").unwrap(),
+    );
+    work.configure(&[(optmem::ConfigKey::EntryChars, Some(5))])
+        .unwrap();
+
+    let (client, child) =
+        connect(&["--memory-dir", dir.to_str().unwrap(), "--store", "work"]).await;
+    let denied = client
+        .call_tool(request("memory_note", json!({"text": "123456"})))
+        .await
+        .unwrap();
+    assert_eq!(denied.is_error, Some(true));
+    assert!(
+        denied.structured_content.as_ref().unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("limit 5")
+    );
+    let accepted = client
+        .call_tool(request("memory_note", json!({"text": "12345"})))
+        .await
+        .unwrap();
+    assert_eq!(accepted.is_error, Some(false));
+    close(client, child).await;
+    assert_eq!(stored_notes(&dir), 0);
+    assert_eq!(stored_notes_in(&dir, "work"), 1);
+    assert!(!dir.join(".test-config/optmem/config.toml").exists());
 }

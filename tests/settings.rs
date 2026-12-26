@@ -17,6 +17,7 @@ fn cli(home: &Path) -> Command {
         .env("HOME", home)
         .env_remove("OPTMEM_CONFIG")
         .env_remove("MEMORY_DIR")
+        .env_remove("OPTMEM_STORE")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME");
     command

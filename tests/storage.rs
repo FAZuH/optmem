@@ -359,6 +359,93 @@ fn backend_rejects_overwrite_and_skipped_summary_slots() {
 }
 
 #[test]
+fn named_stores_share_a_database_but_keep_rows_and_config_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let default = store(temp.path());
+    for i in 0..4 {
+        default.note(day(), &format!("default {i}")).unwrap();
+    }
+    settle(&default);
+
+    let work = OptMem::new(SqliteStorage::open_store(temp.path(), "team/work").unwrap());
+    assert!(work.is_empty().unwrap());
+    assert_eq!(work.note(day(), "work first").unwrap().id, 0);
+    for i in 1..4 {
+        work.note(day(), &format!("work {i}")).unwrap();
+    }
+    settle(&work);
+    work.configure(&[(ConfigKey::WakeLines, Some(7))]).unwrap();
+
+    assert_eq!(
+        default
+            .recall("")
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect::<Vec<_>>(),
+        ["default 0", "default 1", "default 2", "default 3"]
+    );
+    assert_eq!(
+        work.recall("")
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect::<Vec<_>>(),
+        ["work first", "work 1", "work 2", "work 3"]
+    );
+    assert_eq!(default.config().unwrap().wake_lines, 96);
+    assert_eq!(work.config().unwrap().wake_lines, 7);
+
+    work.forget(block("0-1")).unwrap();
+    assert!(matches!(
+        work.zoom(block("0-3")).unwrap()[0],
+        optmem::MemoryView::Summary { text: None, .. }
+    ));
+    assert_eq!(
+        default.zoom(block("0-3")).unwrap()[0].to_string(),
+        "#0-1 settled"
+    );
+}
+
+#[test]
+fn concurrent_named_stores_keep_ids_and_rows_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let default = store(temp.path());
+    default.note(day(), "default stays").unwrap();
+    let path = temp.path().to_path_buf();
+
+    std::thread::scope(|scope| {
+        for store_name in ["left", "right"] {
+            let path = path.clone();
+            scope.spawn(move || {
+                let memory = OptMem::new(SqliteStorage::open_store(&path, store_name).unwrap());
+                for i in 0..10 {
+                    memory.note(day(), &format!("{store_name} {i}")).unwrap();
+                }
+            });
+        }
+    });
+
+    for (store_name, other) in [("left", "right"), ("right", "left")] {
+        let memory = OptMem::new(SqliteStorage::open_store(&path, store_name).unwrap());
+        let entries = memory.recall("").unwrap().entries;
+        assert_eq!(
+            entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.text.starts_with(store_name))
+        );
+        assert_eq!(memory.recall(other).unwrap().total_matches, 0);
+    }
+    assert_eq!(default.recall("").unwrap().total_matches, 1);
+}
+
+#[test]
 fn a_database_this_version_cannot_read_is_refused_and_left_alone() {
     let newer = tempfile::tempdir().unwrap();
     drop(store(newer.path()));

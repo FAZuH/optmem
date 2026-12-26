@@ -19,8 +19,8 @@ use super::{Storage, StorageTransaction, check_level, legacy};
 /// The database inside a store directory.
 pub const DATABASE_FILE: &str = "optmem.db";
 const SCHEMA_VERSION: i64 = 1;
-/// Every table keys its rows by store; only the unnamed one exists so far.
-const STORE: &str = "";
+/// Rows without a named store belong to the default store.
+const DEFAULT_STORE: &str = "";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `migrated` records how many notes `LOG.txt` held when it was converted, so
@@ -60,6 +60,7 @@ CREATE TABLE migrated (
 pub struct SqliteStorage {
     root: PathBuf,
     database: PathBuf,
+    store: String,
     connection: Mutex<Connection>,
 }
 
@@ -74,7 +75,7 @@ pub struct Migration {
 impl SqliteStorage {
     /// Open an existing identity. Never creates a directory or a database.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::attach(path.as_ref(), false)
+        Self::attach(path.as_ref(), false, DEFAULT_STORE)
     }
 
     /// Create an identity explicitly; an existing one is opened unchanged.
@@ -88,7 +89,29 @@ impl SqliteStorage {
             builder.mode(0o700);
         }
         builder.create(root).map_err(|e| io(root, e))?;
-        Self::attach(root, true)
+        Self::attach(root, true, DEFAULT_STORE)
+    }
+
+    /// Open a named store in an existing identity. A missing store reads empty;
+    /// the first note creates its rows.
+    pub fn open_store(path: impl AsRef<Path>, store: &str) -> Result<Self> {
+        crate::store::validate(store)?;
+        Self::attach(path.as_ref(), false, store)
+    }
+
+    /// Initialize an identity and bind to a named store inside it.
+    pub fn initialize_store(path: impl AsRef<Path>, store: &str) -> Result<Self> {
+        crate::store::validate(store)?;
+        let root = path.as_ref();
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(root).map_err(|e| io(root, e))?;
+        Self::attach(root, true, store)
     }
 
     /// The store directory.
@@ -96,7 +119,12 @@ impl SqliteStorage {
         &self.root
     }
 
-    fn attach(root: &Path, create: bool) -> Result<Self> {
+    /// The selected store name; empty for the default store.
+    pub fn store(&self) -> &str {
+        &self.store
+    }
+
+    fn attach(root: &Path, create: bool, store: &str) -> Result<Self> {
         require_directory(root)?;
         let database = root.join(DATABASE_FILE);
         let log = legacy::log_records(root)?;
@@ -126,6 +154,7 @@ impl SqliteStorage {
         Ok(Self {
             root: root.into(),
             database,
+            store: store.into(),
             connection: Mutex::new(connection),
         })
     }
@@ -174,15 +203,15 @@ impl SqliteStorage {
         }
         let error = failed(&database);
         for entry in &old.entries {
-            insert_note(&tx, entry.id, entry.date, &entry.text).map_err(&error)?;
+            insert_note(&tx, DEFAULT_STORE, entry.id, entry.date, &entry.text).map_err(&error)?;
         }
         for (block, text) in &old.summaries {
-            insert_summary(&tx, *block, text).map_err(&error)?;
+            insert_summary(&tx, DEFAULT_STORE, *block, text).map_err(&error)?;
         }
-        insert_config(&tx, &old.config).map_err(&error)?;
+        insert_config(&tx, DEFAULT_STORE, &old.config).map_err(&error)?;
         tx.execute(
             "INSERT OR REPLACE INTO migrated (store, log_records) VALUES (?1, ?2)",
-            params![STORE, sql_integer(old.entries.len() as u64)?],
+            params![DEFAULT_STORE, sql_integer(old.entries.len() as u64)?],
         )
         .map_err(&error)?;
         tx.commit().map_err(&error)?;
@@ -196,9 +225,9 @@ impl SqliteStorage {
     }
 }
 
-/// The sizes kept with the memory in `root`, if there is one. Reading them never
+/// The sizes kept with one store in `root`, if there are any. Reading them never
 /// creates anything. Old-format sizes are reachable only by migrating first.
-pub(crate) fn stored_config(root: &Path) -> Result<Option<ConfigOverrides>> {
+pub(crate) fn stored_config_in(root: &Path, store: &str) -> Result<Option<ConfigOverrides>> {
     let database = root.join(DATABASE_FILE);
     let records = legacy::log_records(root)?;
     let connection = if database.try_exists().map_err(|e| io(&database, e))? {
@@ -222,7 +251,7 @@ pub(crate) fn stored_config(root: &Path) -> Result<Option<ConfigOverrides>> {
         return Err(Error::Unmigrated(root.into()));
     }
     match connection {
-        Some(connection) if ready => select_config(&connection, &database).map(Some),
+        Some(connection) if ready => select_config(&connection, &database, store).map(Some),
         _ => Ok(None),
     }
 }
@@ -354,7 +383,7 @@ fn migrated_records(connection: &Connection, database: &Path) -> Result<Option<u
     let records: Option<i64> = connection
         .query_row(
             "SELECT log_records FROM migrated WHERE store = ?1",
-            [STORE],
+            [DEFAULT_STORE],
             |row| row.get(0),
         )
         .optional()
@@ -367,7 +396,9 @@ fn migrated_records(connection: &Connection, database: &Path) -> Result<Option<u
 fn is_unmigrated(connection: &Connection, database: &Path, records: u64) -> Result<bool> {
     Ok(records > 0
         && migrated_records(connection, database)?.is_none()
-        && last_id(connection).map_err(failed(database))?.is_none())
+        && last_id(connection, DEFAULT_STORE)
+            .map_err(failed(database))?
+            .is_none())
 }
 
 fn check_old_log(connection: &Connection, root: &Path, records: u64) -> Result<()> {
@@ -425,11 +456,11 @@ fn sql_integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(|_| Error::Storage(format!("{value} is too large to store")))
 }
 
-fn last_id(connection: &Connection) -> rusqlite::Result<Option<i64>> {
+fn last_id(connection: &Connection, store: &str) -> rusqlite::Result<Option<i64>> {
     connection
         .query_row(
             "SELECT id FROM notes WHERE store = ?1 ORDER BY id DESC LIMIT 1",
-            [STORE],
+            [store],
             |row| row.get(0),
         )
         .optional()
@@ -437,6 +468,7 @@ fn last_id(connection: &Connection) -> rusqlite::Result<Option<i64>> {
 
 fn insert_note(
     connection: &Connection,
+    store: &str,
     id: u64,
     date: chrono::NaiveDate,
     text: &str,
@@ -444,25 +476,34 @@ fn insert_note(
     connection
         .execute(
             "INSERT INTO notes (store, id, date, text) VALUES (?1, ?2, ?3, ?4)",
-            params![STORE, signed(id)?, date.to_string(), text],
+            params![store, signed(id)?, date.to_string(), text],
         )
         .map(drop)
 }
 
-fn insert_summary(connection: &Connection, block: Block, text: &str) -> rusqlite::Result<()> {
+fn insert_summary(
+    connection: &Connection,
+    store: &str,
+    block: Block,
+    text: &str,
+) -> rusqlite::Result<()> {
     connection
         .execute(
             "INSERT INTO summaries (store, size, lo, text) VALUES (?1, ?2, ?3, ?4)",
-            params![STORE, signed(block.size())?, signed(block.lo())?, text],
+            params![store, signed(block.size())?, signed(block.lo())?, text],
         )
         .map(drop)
 }
 
-fn insert_config(connection: &Connection, overrides: &ConfigOverrides) -> rusqlite::Result<()> {
+fn insert_config(
+    connection: &Connection,
+    store: &str,
+    overrides: &ConfigOverrides,
+) -> rusqlite::Result<()> {
     for (key, &value) in overrides {
         connection.execute(
             "INSERT INTO config (store, name, value) VALUES (?1, ?2, ?3)",
-            params![STORE, key.to_string(), signed(value as u64)?],
+            params![store, key.to_string(), signed(value as u64)?],
         )?;
     }
     Ok(())
@@ -472,13 +513,13 @@ fn signed(value: u64) -> rusqlite::Result<i64> {
     i64::try_from(value).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
 }
 
-fn select_config(connection: &Connection, database: &Path) -> Result<ConfigOverrides> {
+fn select_config(connection: &Connection, database: &Path, store: &str) -> Result<ConfigOverrides> {
     let error = failed(database);
     let mut statement = connection
         .prepare("SELECT name, value FROM config WHERE store = ?1")
         .map_err(&error)?;
     let rows = statement
-        .query_map([STORE], |row| {
+        .query_map([store], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
         .map_err(&error)?;
@@ -501,6 +542,7 @@ fn select_config(connection: &Connection, database: &Path) -> Result<ConfigOverr
 struct Transaction<'a> {
     connection: MutexGuard<'a, Connection>,
     database: &'a Path,
+    store: &'a str,
     /// A write reached the database only in part.
     poisoned: bool,
 }
@@ -525,6 +567,7 @@ impl Storage for SqliteStorage {
         Ok(Box::new(Transaction {
             connection,
             database: &self.database,
+            store: &self.store,
             poisoned: false,
         }))
     }
@@ -556,7 +599,7 @@ impl Transaction<'_> {
 
 impl StorageTransaction for Transaction<'_> {
     fn entry_count(&mut self) -> Result<u64> {
-        let last = last_id(&self.connection).map_err(failed(self.database))?;
+        let last = last_id(&self.connection, self.store).map_err(failed(self.database))?;
         Ok(last.map_or(0, |id| id as u64 + 1))
     }
 
@@ -573,7 +616,7 @@ impl StorageTransaction for Transaction<'_> {
             )
             .map_err(&error)?;
         let mut rows = statement
-            .query(params![STORE, sql_integer(lo)?, sql_integer(hi)?])
+            .query(params![self.store, sql_integer(lo)?, sql_integer(hi)?])
             .map_err(&error)?;
         let mut out = Vec::new();
         let mut id = lo;
@@ -603,9 +646,10 @@ impl StorageTransaction for Transaction<'_> {
 
     fn append_entries(&mut self, entries: &[NewMemory]) -> Result<u64> {
         let base = self.entry_count()?;
+        let store = self.store;
         self.write(|connection| {
             for (entry, id) in entries.iter().zip(base..) {
-                insert_note(connection, id, entry.date, &entry.text)?;
+                insert_note(connection, store, id, entry.date, &entry.text)?;
             }
             Ok(())
         })?;
@@ -621,7 +665,7 @@ impl StorageTransaction for Transaction<'_> {
             .connection
             .query_row(
                 "SELECT lo FROM summaries WHERE store = ?1 AND size = ?2 ORDER BY lo DESC LIMIT 1",
-                params![STORE, signed_size],
+                params![self.store, signed_size],
                 |row| row.get(0),
             )
             .optional()
@@ -643,7 +687,7 @@ impl StorageTransaction for Transaction<'_> {
             .query_row(
                 "SELECT CAST(text AS BLOB) FROM summaries
                  WHERE store = ?1 AND size = ?2 AND lo = ?3",
-                params![STORE, size, lo],
+                params![self.store, size, lo],
                 |row| row.get(0),
             )
             .optional()
@@ -665,7 +709,8 @@ impl StorageTransaction for Transaction<'_> {
                 "summary append is not at the next slot".into(),
             ));
         }
-        self.write(|connection| insert_summary(connection, block, text))
+        let store = self.store;
+        self.write(|connection| insert_summary(connection, store, block, text))
     }
 
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()> {
@@ -676,24 +721,26 @@ impl StorageTransaction for Transaction<'_> {
         ) else {
             return Ok(());
         };
+        let store = self.store;
         self.write(|connection| {
             connection.execute(
                 "DELETE FROM summaries WHERE store = ?1 AND size = ?2 AND lo >= ?3",
-                params![STORE, signed_size, from],
+                params![store, signed_size, from],
             )
         })?;
         Ok(())
     }
 
     fn read_config(&mut self) -> Result<ConfigOverrides> {
-        select_config(&self.connection, self.database)
+        select_config(&self.connection, self.database, self.store)
     }
 
     fn write_config(&mut self, overrides: &ConfigOverrides) -> Result<()> {
         Config::from_overrides(overrides)?;
+        let store = self.store;
         self.write(|connection| {
-            connection.execute("DELETE FROM config WHERE store = ?1", [STORE])?;
-            insert_config(connection, overrides)
+            connection.execute("DELETE FROM config WHERE store = ?1", [store])?;
+            insert_config(connection, store, overrides)
         })
     }
 

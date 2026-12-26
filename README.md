@@ -89,6 +89,13 @@ cannot accidentally switch identity.
 | `memo import FILE` | Append dated `YYYY-MM-DD <text>` lines, validated before writing |
 | `memo migrate` | Convert an old `LOG.txt` memory to `optmem.db`; see [Migrating](#migrating) |
 
+`--store NAME` (or `OPTMEM_STORE`) selects a named store inside the memory
+database. A name is one or more `[A-Za-z0-9._-]` segments joined by `/`, with no
+empty, `.` or `..` segment. Omitting it selects the default store. The choice is
+explicit only; nothing inspects the working directory or git. A missing store
+reads as empty, and its first note creates it. The default store keeps the rows
+that existed before named stores.
+
 Sizes: `WAKE_LINES=96`, `ENTRY_CHARS=280`, `PART_CHARS=20000`, `PART_LINES=500`.
 Changing the reading budget does not recompute stored summaries. All sizes must
 be positive; `ENTRY_CHARS` cannot exceed 280. A cover needs at least the number
@@ -140,7 +147,8 @@ After selecting a missing directory, initialize it explicitly.
 
 `--config PATH` overrides `OPTMEM_CONFIG` and XDG discovery. For storage selection,
 `--memory-dir PATH` overrides `MEMORY_DIR`, which overrides `storage_dir` in the
-config. `--instruction-path PATH` overrides `OPTMEM_INSTRUCTION_PATH`, which
+config. `--store NAME` overrides `OPTMEM_STORE`; both binaries accept it for local
+stdio use. `--instruction-path PATH` overrides `OPTMEM_INSTRUCTION_PATH`, which
 overrides `instruction_path` in the config. When no instruction path is set, no
 snapshot is written. A directory selected on `init` becomes the stored default;
 on other commands it is a temporary override. `~` expands to HOME; relative paths
@@ -241,6 +249,8 @@ so in-memory and remote integrations can use the same settings as `memo`.
 
 - `SqliteStorage::initialize(path)` explicitly creates an identity.
 - `SqliteStorage::open(path)` opens an existing identity.
+- `SqliteStorage::open_store(path, name)` and `initialize_store` bind to a named
+  store inside the database; `optmem::store::validate` checks a store name.
 - `SqliteStorage::migrate(path)` converts an old-format one.
 - `MemoryStorage::new()` is thread-safe, isolated and entirely in-memory.
 - Implement `Storage` and `StorageTransaction` for a database, remote service,
@@ -258,10 +268,14 @@ separate processes when applicable. See the trait documentation in
 `src/storage/mod.rs` for the complete contract.
 
 `SqliteStorage` keeps a memory in `optmem.db` in the store directory, using
-SQLite (bundled, so none needs to be installed) in WAL mode. Transactions take
-the database's write lock: processes take turns, waiting up to a minute for a
-busy database. The schema has a version; a database from a newer version is
-refused. Forgetting summaries never changes notes.
+SQLite (bundled, so none needs to be installed) in WAL mode. Named stores share
+that one database file; every note, summary and stored config row is keyed by its
+store and every read and write filters on one store. Each store handle opens its
+own connection, and transactions still serialize writes on the database's write
+lock: processes take turns, waiting up to a minute for a busy database. The
+schema has a version; a database from a newer version is refused. Forgetting
+summaries never changes notes. `OptMem::view(lines)` renders the bounded memory
+view without compression prompts or clock text.
 
 The store directory must be on a local filesystem: **network filesystems are not
 supported**, because WAL needs shared memory. To share a memory between machines,
@@ -341,8 +355,10 @@ cargo install --path crates/optmem-mcp
 
 Launch it through your MCP client with command `optmem-mcp`. It reads storage_dir
 and size limits from the shared XDG user config. `--config`/`OPTMEM_CONFIG` selects
-another config; `MEMORY_DIR` or `--memory-dir PATH` temporarily selects another store;
-`OPTMEM_INSTRUCTION_PATH` or `--instruction-path PATH` selects the snapshot file.
+another config; `MEMORY_DIR` or `--memory-dir PATH` temporarily selects another store
+directory; `--store NAME` or `OPTMEM_STORE` selects a named store inside it for the
+stdio server; `OPTMEM_INSTRUCTION_PATH` or `--instruction-path PATH` selects the
+snapshot file.
 A missing identity is an error, not an empty memory. Initialize it using `memo init`,
 or explicitly give the server `--init` (safe to repeat, preserves existing
 data). Use an absolute executable path when the client does not inherit your PATH.
@@ -365,11 +381,12 @@ at `target/debug/optmem-mcp`. Running `cargo run -p optmem-mcp -- --init` also s
 the stdio server, but it waits for MCP input rather than opening a web UI.
 
 The default catalog has five tools: `memory_note`, `memory_recall`, `memory_zoom`,
-`memory_wake`, and `memory_nap`. `--allow-forget` adds `memory_forget`.
-`--read-only` hides notes/forget and rejects note appends and summary submissions,
-including direct calls to hidden tools; wake, recall, zoom, and nap queries remain
-available. `--read-only` and `--allow-forget` cannot be combined. Initialization
-advertises instructions for the complete memory lifecycle.
+`memory_wake`, and `memory_nap`. `--allow-forget` adds `memory_forget` for stdio
+and tokenless HTTP bindings. `--read-only` hides notes/forget and rejects note
+appends and summary submissions, including direct calls to hidden tools; wake,
+recall, zoom, and nap queries remain available. `--read-only` and
+`--allow-forget` cannot be combined. Initialization advertises instructions for
+the complete memory lifecycle.
 
 **Compression uses the connected agent's full context, not a separate source-only
 model.** MCP does not automatically provide the server with the caller's complete
@@ -399,15 +416,21 @@ or server-side summarizer is enabled by this server.
 
 ### Remote over HTTP
 
-`--transport http` serves the same tools over MCP Streamable HTTP at `/mcp`, so a
-client on another machine starts no process. The server speaks plain HTTP. TLS
-belongs to a reverse proxy in front of it; without one, use it only over loopback
-or an already encrypted network such as a VPN or Tailscale, because the token and
-memories are otherwise sent in clear text.
+`--transport http` serves the same tools over MCP Streamable HTTP at `/mcp` for
+the default store and at `/mcp/<name>` for a named store, so a client on another
+machine starts no process. The store is fixed by the URL for the whole binding;
+it is never a tool argument, so the model cannot choose another store. A missing
+named store reads empty and its first note creates it. Other paths answer `404`;
+an invalid store name in a path answers `400` before touching storage. `--store`
+is not used with HTTP; select the store in the URL instead.
+
+The server speaks plain HTTP. TLS belongs to a reverse proxy in front of it;
+without one, use it only over loopback or an already encrypted network such as a
+VPN or Tailscale, because the token and memories are otherwise sent in clear text.
 
 ```sh
 mkdir -p ~/.config/optmem
-(umask 077; openssl rand -hex 32 > ~/.config/optmem/mcp-token)
+(umask 077; printf 'agent %s\n' "$(openssl rand -hex 32)" > ~/.config/optmem/mcp-token)
 optmem-mcp --transport http --bind "$(tailscale ip -4):8787" \
   --allowed-host memory-host:8787 \
   --token-file ~/.config/optmem/mcp-token
@@ -418,29 +441,74 @@ optmem-mcp --transport http --bind "$(tailscale ip -4):8787" \
 - `--allowed-host` adds an accepted `Host` header, such as the name clients or a
   reverse proxy use. The bind address, `localhost` and `127.0.0.1`, each with the
   bound port, are accepted already.
-- `--token-file` (or `OPTMEM_MCP_TOKEN_FILE`) requires
-  `Authorization: Bearer <token>` on every request except those to `/healthz`.
-  Surrounding whitespace in the file is ignored.
+- `--token-file` (or `OPTMEM_MCP_TOKEN_FILE`) holds one or more lines of
+  `<role> <token>`, separated by whitespace. Roles are `agent`, `summarizer` and
+  `admin`; repeat a role on several lines for several tokens. Every token must be
+  at least 16 bytes of printable ASCII. The file needs `Authorization: Bearer
+  <token>` on every request except those to `/healthz`. A token works on every
+  store; roles are not limited per store.
 
-MCP is served on `/mcp` only; other paths answer `404`. `/healthz` needs no token
-and no particular `Host`: `GET` and `HEAD` answer `200`, other methods `405`.
+Role capabilities:
+
+| Role | Capabilities | MCP tools |
+| --- | --- | --- |
+| `agent` | read + note | `memory_note`; read tools |
+| `summarizer` | read + submit | read tools; `memory_nap` submission |
+| `admin` | read + note + submit + forget | all tools, including `memory_forget` |
+
+Read tools are `memory_recall`, `memory_zoom`, and `memory_wake`, plus the
+read-only `memory_nap` query. A role's policy also governs tool discovery, and a
+direct call to a hidden or forbidden tool is refused. `--read-only` still
+restricts every token.
+
+Plain HTTP routes use the same bearer tokens and store names:
+
+- `POST /note/<name>` (agent or admin) takes `{"text": "..."}`, rejects unknown
+  fields, and applies the note tool's validation: trimmed non-empty, one line,
+  at most `entry_chars` bytes. Success is `201` with
+  `{"memory":{"id":12,"date":"YYYY-MM-DD","text":"..."},"compression_pending":<n or null>}`.
+- `GET /recall/<name>?q=<regex>` (any role) searches raw lines with a
+  case-insensitive Rust regex. Query values are percent-decoded, but `+` stays
+  literal rather than becoming a space, so `?q=a+` is a regex quantifier; use
+  `%2B` for a literal plus. Missing or empty `q` is `400`; an invalid regex is
+  `400` with the parse error. Success is
+  `{"memories":[{"id":12,"date":"YYYY-MM-DD","text":"..."}],"total_matches":<n>,"truncated":<bool>}`,
+  using the recall tool's truncation rule.
+- `GET /view/<name>?lines=<n>` (any role) returns `text/plain; charset=utf-8` with
+  at most `n` lines of the memory view (default `wake_lines`), never compression
+  prompts or clock text. Small values are cut at a line boundary instead of
+  failing; `lines=0` is empty. A missing store answers `200` with an empty
+  body/list. The body is byte-identical until a note or summary changes; `ETag`
+  hashes the body and a matching `If-None-Match` returns `304`.
+
+Plain-route errors are JSON `{"error": "<message>"}` with `400` bad input or store
+name, `401` missing or bad bearer token, and `403` insufficient role or unlisted
+`Host`. Plain routes always require a valid bearer token, even on loopback without
+a `--token-file`; without one they answer `401`. They also accept only the same
+`Host` values as `/mcp` (`403` otherwise).
 
 The server refuses to start, before `--init` touches the store or config, when:
 
 - `--bind` is not a loopback address (`127.0.0.0/8` or `::1`) and there is no
   `--token-file`. This includes `0.0.0.0`, `::`, LAN and Tailscale addresses.
 - The token file cannot be read.
-- The token file is empty or holds only whitespace.
-- The token is shorter than 16 bytes.
-- The token is not a single line of printable ASCII.
-- On Unix, the token file grants any permission to other users
-  (`mode & 0o007 != 0`, for example `0644`). Group access is allowed (`0640`).
-  Permissions are not checked on other systems.
+- The token file has no `<role> <token>` lines, or is empty or only whitespace.
+- A line does not parse as exactly `<role> <token>`, for example an old
+  single-token file.
+- A role is not `agent`, `summarizer` or `admin`.
+- Any token is shorter than 16 bytes or contains non-printable or non-ASCII bytes.
+- A token appears more than once in the file.
+- On Unix, the token file refuses others access: any permission for other users
+  (`mode & 0o007 != 0`, for example `0644`) stops startup. Group access is
+  allowed (`0640`). Permissions are not checked on other systems.
 
-Outside `/healthz`, a request without the right token gets `401`, and a `/mcp`
-request with an unlisted `Host` gets `403`. On a loopback address without `--token-file`, every local user and process
-that can reach the port has full access. A reverse proxy on the same host counts
-as local, so keep `--token-file` when a proxy exposes the server.
+`/healthz` needs no token and no particular `Host`: `GET` and `HEAD` answer `200`,
+other methods `405`. Outside `/healthz`, a request without the right token gets
+`401`, and an MCP or plain-route request with an unlisted `Host` gets `403`. On a
+loopback address without `--token-file`, `/mcp` is open to every local user and
+process that can reach the port, while `/note`, `/recall` and `/view` still
+require a bearer token (`401`). A reverse proxy on the same host counts as local,
+so keep `--token-file` when a proxy exposes the server.
 
 Sessions are in-memory. One expires after 5 minutes without a message, even if
 the client keeps a stream open, and a restart drops them all. The next request
@@ -483,9 +551,10 @@ Settings tests cover XDG paths, plain PATH-based commands, user-config precedenc
 byte limits shared by both binaries, atomic edits, and old-directory adoption.
 MCP tests use a real rmcp client over duplex streams and launch the actual stdio
 binary to verify initialization, shared handlers, restart persistence, permissions,
-protocol errors, and shutdown on client disconnect. HTTP tests launch the binary on
-loopback and check bearer, `Host` and path rejection, startup refusals, notes
-through a real client, and shutdown while clients are connected or a call waits
-for a busy database.
+protocol errors, store selection, and shutdown on client disconnect. HTTP tests
+launch the binary on loopback and check bearer roles, `Host` and path rejection,
+named-store isolation, plain routes and ETag, startup refusals, notes through a
+real client, and shutdown while clients are connected or a call waits for a busy
+database.
 
 The memory design follows the Python OptMem at upstream commit `1fb164c`.
