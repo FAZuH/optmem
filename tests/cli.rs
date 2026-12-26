@@ -329,6 +329,120 @@ fn store_selection_by_flag_and_env_isolates_named_stores() {
 }
 
 #[test]
+fn edit_changes_text_lists_covering_summaries_blank_and_drops() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(run(temp.path(), &["init"]).status.success());
+    assert!(
+        run(temp.path(), &["config", "WAKE_LINES=1"])
+            .status
+            .success()
+    );
+    for text in ["fact 0", "fact 1", "fact 2", "fact 3"] {
+        assert!(run(temp.path(), &["note", text]).status.success());
+    }
+    for (block, text) in [("0-1", "pair 01"), ("2-3", "pair 23"), ("0-3", "all four")] {
+        let result = run(temp.path(), &["nap", block, text]);
+        assert!(result.status.success(), "{}", stderr(&result));
+    }
+
+    let edit = run(temp.path(), &["edit", "1", "  changed  "]);
+    assert!(edit.status.success(), "{}", stderr(&edit));
+    let out = stdout(&edit);
+    assert!(out.contains("Edited #1."), "{out}");
+    assert!(out.contains("changed"), "{out}");
+    assert!(out.contains("#0-1 pair 01"), "{out}");
+    assert!(out.contains("#0-3 all four"), "{out}");
+    assert!(!out.contains("Dropped"), "{out}");
+    assert!(stdout(&run(temp.path(), &["recall", "changed"])).contains("#1 "));
+    let wake = run(temp.path(), &["wake"]);
+    assert!(wake.status.success(), "{}", stderr(&wake));
+    assert!(stdout(&wake).contains("all four"));
+    assert!(!stdout(&wake).contains("changed"));
+
+    let conflict = run(temp.path(), &["edit", "1", "x", "--blank"]);
+    assert!(!conflict.status.success());
+    let missing_text = run(temp.path(), &["edit", "1"]);
+    assert!(!missing_text.status.success());
+
+    let blank = run(temp.path(), &["edit", "1", "--blank", "--drop-summaries"]);
+    assert!(blank.status.success(), "{}", stderr(&blank));
+    let out = stdout(&blank);
+    assert!(out.contains("Edited #1."), "{out}");
+    assert!(out.contains("#0-1") && out.contains("#0-3"), "{out}");
+    assert!(out.contains("Dropped"), "{out}");
+    assert!(out.contains("falls back to notes"), "{out}");
+    let wake = run(temp.path(), &["wake"]);
+    assert!(wake.status.success(), "{}", stderr(&wake));
+    let out = stdout(&wake);
+    assert!(out.contains("fact 0"), "{out}");
+    assert!(out.contains("pair 23"), "{out}");
+    assert!(!out.contains("all four"), "{out}");
+    let nap = run(temp.path(), &["nap"]);
+    assert!(nap.status.success(), "{}", stderr(&nap));
+    assert!(
+        stdout(&nap).contains("1 compression remains after this one."),
+        "{}",
+        stdout(&nap)
+    );
+
+    let memory = open(temp.path());
+    assert_eq!(memory.len().unwrap(), 4);
+    let entries = memory.recall("").unwrap().entries;
+    assert_eq!(entries[1].id, 1);
+    assert_eq!(entries[1].text, "");
+    let due = memory.due_jobs().unwrap();
+    assert!(due.iter().any(|job| job.block.to_string() == "0-1"));
+    assert!(due.iter().any(|job| job.block.to_string() == "0-3"));
+
+    let forget_missing = run(temp.path(), &["forget", "0-1"]);
+    assert!(!forget_missing.status.success());
+    assert!(
+        stderr(&forget_missing).contains("No summary at 0-1."),
+        "{}",
+        stderr(&forget_missing)
+    );
+    let forget = run(temp.path(), &["forget", "2-3"]);
+    assert!(forget.status.success(), "{}", stderr(&forget));
+    assert!(
+        stdout(&forget).contains("Forgot 1 summary, from 2-3 up"),
+        "{}",
+        stdout(&forget)
+    );
+
+    let missing = run(temp.path(), &["edit", "99", "x"]);
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("No memory #99"),
+        "{}",
+        stderr(&missing)
+    );
+
+    let added = run(temp.path(), &["note", "fifth"]);
+    assert!(stdout(&added).contains("Saved as #4"));
+    assert_eq!(memory.len().unwrap(), 5);
+
+    assert!(
+        run(temp.path(), &["--store", "work", "init"])
+            .status
+            .success()
+    );
+    assert!(
+        run(temp.path(), &["--store", "work", "note", "work fact"])
+            .status
+            .success()
+    );
+    let named = run(
+        temp.path(),
+        &["--store", "work", "edit", "0", "work changed"],
+    );
+    assert!(named.status.success(), "{}", stderr(&named));
+    let work =
+        OptMem::new(optmem::storage::SqliteStorage::open_store(temp.path(), "work").unwrap());
+    assert_eq!(work.recall("work changed").unwrap().total_matches, 1);
+    assert_eq!(memory.recall("work changed").unwrap().total_matches, 0);
+}
+
+#[test]
 fn named_store_stored_config_applies_without_user_config() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("memory");

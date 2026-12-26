@@ -119,6 +119,19 @@ pub struct NewMemory {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoveringSummary {
+    pub block: Block,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditOutcome {
+    pub memory: Memory,
+    pub summaries: Vec<CoveringSummary>,
+    pub dropped: Vec<Block>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MemoryView {
     Raw(Memory),
     Summary { block: Block, text: Option<String> },

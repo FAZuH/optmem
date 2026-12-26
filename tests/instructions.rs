@@ -76,6 +76,11 @@ fn every_update_refreshes_the_markdown_snapshot() {
     let text = fs::read_to_string(&snapshot).unwrap();
     assert!(text.contains("Snapshots are rewritten after each note"));
 
+    run(&["edit", "0", "The build uses a rewritten wake view"]);
+    let text = fs::read_to_string(&snapshot).unwrap();
+    assert!(text.contains("The build uses a rewritten wake view"));
+    assert!(!text.contains("The build uses a bounded wake view"));
+
     SqliteStorage::open(&memory).unwrap();
     run(&["config", "instruction_path=../instructions/MEMORY.md"]);
     let shown = cli(&home)

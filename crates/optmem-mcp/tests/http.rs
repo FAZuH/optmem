@@ -395,6 +395,417 @@ async fn note_over_http_refreshes_the_instruction_snapshot() {
 }
 
 #[tokio::test]
+async fn edit_route_is_admin_only_reports_and_drops_summaries() {
+    let snapshots = tempfile::tempdir().unwrap();
+    let snapshot = snapshots.path().join("MEMORY.md");
+    let server = start_with_roles(&["--instruction-path", snapshot.to_str().unwrap()]).await;
+    for i in 0..4 {
+        let note = plain(
+            &server,
+            "POST",
+            "/note/edits",
+            Some(ADMIN_TOKEN),
+            &format!(r#"{{"text":"fact {i}"}}"#),
+        )
+        .await;
+        assert_eq!(note.status, 201);
+    }
+    for (block, text) in [("0-1", "pair 01"), ("2-3", "pair 23"), ("0-3", "all four")] {
+        let due = plain(&server, "GET", "/due/edits", Some(SUMMARIZER_TOKEN), "").await;
+        let job = due.json()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["block"] == format!("#{block}"))
+            .unwrap()
+            .clone();
+        let saved = plain(
+            &server,
+            "POST",
+            "/summary/edits",
+            Some(SUMMARIZER_TOKEN),
+            &json!({"block": format!("#{block}"), "version": job["version"], "text": text})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{block}: {saved:?}");
+    }
+
+    let body = r#"{"id":1,"text":"changed","drop_summaries":false}"#;
+    assert_eq!(
+        plain(&server, "POST", "/edit/edits", None, body)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        plain(&server, "POST", "/edit/edits", Some(TOKEN), body)
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        plain(&server, "POST", "/edit/edits", Some(SUMMARIZER_TOKEN), body)
+            .await
+            .status,
+        403
+    );
+    let long = format!(r#"{{"id":1,"text":"{}"}}"#, "x".repeat(281));
+    for bad in [
+        r#"{"id":1,"text":"one\ntwo"}"#,
+        r#"{"id":1,"text":"ok","extra":1}"#,
+        r#"{"id":-1,"text":"ok"}"#,
+        r#"{"id":"1","text":"ok"}"#,
+        r#"{"id":1}"#,
+        r#"{"text":"ok"}"#,
+        r#"{"id":1,"text":"ok","drop_summaries":"yes"}"#,
+        long.as_str(),
+        "not json",
+    ] {
+        let answer = plain(&server, "POST", "/edit/edits", Some(ADMIN_TOKEN), bad).await;
+        assert_eq!(answer.status, 400, "{bad}: {answer:?}");
+        assert!(answer.json()["error"].as_str().is_some(), "{bad}");
+    }
+    for bad_store in ["/edit/.", "/edit/..", "/edit/a//b"] {
+        let answer = plain(
+            &server,
+            "POST",
+            bad_store,
+            Some(ADMIN_TOKEN),
+            r#"{"id":0,"text":"x"}"#,
+        )
+        .await;
+        assert_eq!(answer.status, 400, "{bad_store}: {answer:?}");
+    }
+    let missing = plain(
+        &server,
+        "POST",
+        "/edit/edits",
+        Some(ADMIN_TOKEN),
+        r#"{"id":99,"text":"missing"}"#,
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    assert!(missing.json()["error"].as_str().is_some());
+
+    let edited = plain(
+        &server,
+        "POST",
+        "/edit/edits",
+        Some(ADMIN_TOKEN),
+        r#"{"id":1,"text":"  changed  "}"#,
+    )
+    .await;
+    assert_eq!(edited.status, 200, "{edited:?}");
+    let body = edited.json();
+    assert_eq!(body["memory"]["id"], 1);
+    assert_eq!(body["memory"]["text"], "changed");
+    assert_eq!(body["memory"]["date"].as_str().unwrap().len(), 10);
+    assert_eq!(
+        body["summaries"],
+        json!([
+            {"block": "#0-1", "text": "pair 01"},
+            {"block": "#0-3", "text": "all four"}
+        ])
+    );
+    assert_eq!(body["dropped"], json!([]));
+    assert_eq!(body["compression_pending"], 0);
+    assert!(
+        std::fs::read_to_string(&snapshot)
+            .unwrap()
+            .contains("changed")
+    );
+    let view = plain(&server, "GET", "/view/edits?lines=1", Some(TOKEN), "").await;
+    assert_eq!(view.status, 200);
+    assert!(view.body.contains("all four"), "{view:?}");
+    assert!(!view.body.contains("changed"), "{view:?}");
+
+    let dropped = plain(
+        &server,
+        "POST",
+        "/edit/edits",
+        Some(ADMIN_TOKEN),
+        r#"{"id":1,"text":"changed again","drop_summaries":true}"#,
+    )
+    .await;
+    assert_eq!(dropped.status, 200, "{dropped:?}");
+    let body = dropped.json();
+    assert_eq!(body["memory"]["text"], "changed again");
+    assert_eq!(
+        body["summaries"],
+        json!([
+            {"block": "#0-1", "text": "pair 01"},
+            {"block": "#0-3", "text": "all four"}
+        ])
+    );
+    assert_eq!(body["dropped"], json!(["#0-1", "#0-3"]));
+    assert_eq!(body["compression_pending"], 2);
+    let view = plain(&server, "GET", "/view/edits?lines=3", Some(TOKEN), "").await;
+    assert_eq!(view.status, 200);
+    assert!(view.body.contains("changed again"), "{view:?}");
+    assert!(view.body.contains("fact 0"), "{view:?}");
+    assert!(view.body.contains("fact 2"), "{view:?}");
+    assert!(!view.body.contains("all four"), "{view:?}");
+    let memory = open_memory(&server, "edits");
+    assert_eq!(
+        memory.zoom("0-3".parse().unwrap()).unwrap()[1].to_string(),
+        "#2-3 pair 23"
+    );
+    let due = plain(&server, "GET", "/due/edits", Some(SUMMARIZER_TOKEN), "").await;
+    assert_eq!(due.status, 200);
+    let blocks: Vec<String> = due.json()["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["block"].as_str().unwrap().to_string())
+        .collect();
+    assert!(blocks.contains(&"#0-1".to_string()), "{blocks:?}");
+    assert!(blocks.contains(&"#0-3".to_string()), "{blocks:?}");
+    let wake = connect_to(server.addr, "/mcp/edits", SUMMARIZER_TOKEN).await;
+    let wake = call(&wake, "memory_wake", json!({})).await;
+    let entries = wake["result"]["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["memory"]["text"] == "changed again"),
+        "{entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["memory"]["text"] == "fact 2"),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn edit_drop_reports_pending_count_for_sparse_gaps() {
+    let server = start_with_roles(&[]).await;
+    for (store, edit_id, expected_dropped, expected_blocks) in [
+        (
+            "gap8",
+            3,
+            json!(["#2-3", "#0-3", "#0-7"]),
+            vec!["#2-3", "#0-3", "#0-7"],
+        ),
+        (
+            "gap8last",
+            7,
+            json!(["#6-7", "#4-7", "#0-7"]),
+            vec!["#6-7", "#4-7", "#0-7"],
+        ),
+    ] {
+        for i in 0..8 {
+            let note = plain(
+                &server,
+                "POST",
+                &format!("/note/{store}"),
+                Some(ADMIN_TOKEN),
+                &format!(r#"{{"text":"fact {i}"}}"#),
+            )
+            .await;
+            assert_eq!(note.status, 201);
+        }
+        loop {
+            let due = plain(
+                &server,
+                "GET",
+                &format!("/due/{store}"),
+                Some(SUMMARIZER_TOKEN),
+                "",
+            )
+            .await;
+            assert_eq!(due.status, 200);
+            let jobs = due.json()["jobs"].as_array().unwrap().clone();
+            if jobs.is_empty() {
+                break;
+            }
+            let job = &jobs[0];
+            let saved = plain(
+                &server,
+                "POST",
+                &format!("/summary/{store}"),
+                Some(SUMMARIZER_TOKEN),
+                &json!({
+                    "block": job["block"],
+                    "version": job["version"],
+                    "text": format!("summary {}", job["block"])
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(saved.status, 200, "{store}: {saved:?}");
+        }
+        let edited = plain(
+            &server,
+            "POST",
+            &format!("/edit/{store}"),
+            Some(ADMIN_TOKEN),
+            &json!({"id": edit_id, "text": "edited", "drop_summaries": true}).to_string(),
+        )
+        .await;
+        assert_eq!(edited.status, 200, "{store}: {edited:?}");
+        let body = edited.json();
+        assert_eq!(body["dropped"], expected_dropped, "{store}: {body}");
+        assert_eq!(body["compression_pending"], 3, "{store}: {body}");
+        let due = plain(
+            &server,
+            "GET",
+            &format!("/due/{store}"),
+            Some(SUMMARIZER_TOKEN),
+            "",
+        )
+        .await;
+        assert_eq!(due.status, 200);
+        let blocks: Vec<String> = due.json()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["block"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(blocks, expected_blocks, "{store}");
+        assert_eq!(
+            blocks.len() as u64,
+            body["compression_pending"].as_u64().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn edit_invalidates_pre_edit_summary_versions_and_blank_keeps_ids() {
+    let server = start_with_roles(&[]).await;
+    for i in 0..4 {
+        let note = plain(
+            &server,
+            "POST",
+            "/note/staleedit",
+            Some(ADMIN_TOKEN),
+            &format!(r#"{{"text":"fact {i}"}}"#),
+        )
+        .await;
+        assert_eq!(note.status, 201);
+    }
+    let due = plain(&server, "GET", "/due/staleedit", Some(SUMMARIZER_TOKEN), "").await;
+    let jobs = due.json()["jobs"].as_array().unwrap().clone();
+    let version_of = |block: &str| -> String {
+        jobs.iter().find(|job| job["block"] == block).unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let old_pair = version_of("#0-1");
+    let old_parent = version_of("#0-3");
+    let other_pair = version_of("#2-3");
+
+    let edited = plain(
+        &server,
+        "POST",
+        "/edit/staleedit",
+        Some(ADMIN_TOKEN),
+        r#"{"id":0,"text":"edited zero"}"#,
+    )
+    .await;
+    assert_eq!(edited.status, 200, "{edited:?}");
+    let due = plain(&server, "GET", "/due/staleedit", Some(SUMMARIZER_TOKEN), "").await;
+    let jobs_after = due.json()["jobs"].as_array().unwrap().clone();
+    let new_version = |block: &str| -> String {
+        jobs_after.iter().find(|job| job["block"] == block).unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let new_pair = new_version("#0-1");
+    let new_parent = new_version("#0-3");
+    assert_ne!(new_pair, old_pair);
+    assert_ne!(new_parent, old_parent);
+    assert_eq!(new_version("#2-3"), other_pair);
+
+    let stale = plain(
+        &server,
+        "POST",
+        "/summary/staleedit",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-1", "version": old_pair, "text": "stale pair"}).to_string(),
+    )
+    .await;
+    assert_eq!(stale.status, 409);
+    let saved = plain(
+        &server,
+        "POST",
+        "/summary/staleedit",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-1", "version": new_pair, "text": "new pair"}).to_string(),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
+    let saved = plain(
+        &server,
+        "POST",
+        "/summary/staleedit",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#2-3", "version": other_pair, "text": "other pair"}).to_string(),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
+    let stale_parent = plain(
+        &server,
+        "POST",
+        "/summary/staleedit",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-3", "version": old_parent, "text": "stale parent"}).to_string(),
+    )
+    .await;
+    assert_eq!(stale_parent.status, 409);
+
+    let blanked = plain(
+        &server,
+        "POST",
+        "/edit/staleedit",
+        Some(ADMIN_TOKEN),
+        r#"{"id":0,"text":""}"#,
+    )
+    .await;
+    assert_eq!(blanked.status, 200, "{blanked:?}");
+    let body = blanked.json();
+    assert_eq!(body["memory"]["id"], 0);
+    assert_eq!(body["memory"]["text"], "");
+    assert_eq!(body["memory"]["date"].as_str().unwrap().len(), 10);
+    let recall = plain(
+        &server,
+        "GET",
+        "/recall/staleedit?q=.",
+        Some(SUMMARIZER_TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(recall.status, 200);
+    let body = recall.json();
+    assert_eq!(body["total_matches"], 4);
+    assert_eq!(body["memories"][0]["id"], 0);
+    assert_eq!(body["memories"][0]["text"], "");
+    let view = plain(
+        &server,
+        "GET",
+        "/view/staleedit?lines=4",
+        Some(SUMMARIZER_TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(view.status, 200);
+    assert!(view.body.contains("#0 "), "{view:?}");
+    let added = plain(
+        &server,
+        "POST",
+        "/note/staleedit",
+        Some(ADMIN_TOKEN),
+        r#"{"text":"fifth fact"}"#,
+    )
+    .await;
+    assert_eq!(added.status, 201);
+    assert_eq!(added.json()["memory"]["id"], 4);
+}
+
+#[tokio::test]
 async fn named_stores_are_isolated_over_mcp_and_plain_routes() {
     let server = start_with_token(&[]).await;
     let work = connect_to(server.addr, "/mcp/team/work", TOKEN).await;

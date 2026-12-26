@@ -401,6 +401,29 @@ struct NoteRequest {
     text: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditRequest {
+    id: u64,
+    text: String,
+    #[serde(default)]
+    drop_summaries: bool,
+}
+
+#[derive(Serialize)]
+struct CoveringSummaryJson {
+    block: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct EditBody {
+    memory: MemoryJson,
+    summaries: Vec<CoveringSummaryJson>,
+    dropped: Vec<String>,
+    compression_pending: Option<u64>,
+}
+
 #[derive(Serialize)]
 struct DueBody {
     jobs: Vec<DueJobJson>,
@@ -486,6 +509,7 @@ async fn serve_http(cli: Cli, mut context: HttpContext) -> Result<(), Box<dyn st
         .layer(middleware::from_fn_with_state(context.clone(), bind_store));
     let plain = Router::new()
         .route("/note/{*store}", post(note_route))
+        .route("/edit/{*store}", post(edit_route))
         .route("/recall/{*store}", get(recall_route))
         .route("/view/{*store}", get(view_route))
         .route("/due/{*store}", get(due_route))
@@ -683,7 +707,7 @@ async fn require_plain_host(
 }
 
 fn is_plain_path(path: &str) -> bool {
-    ["/note", "/recall", "/view", "/due", "/summary"]
+    ["/note", "/edit", "/recall", "/view", "/due", "/summary"]
         .iter()
         .any(|prefix| {
             path == *prefix
@@ -718,6 +742,7 @@ fn store_from_path(path: &str) -> Result<Option<String>, String> {
     let rest = [
         "/mcp/",
         "/note/",
+        "/edit/",
         "/recall/",
         "/view/",
         "/due/",
@@ -843,6 +868,72 @@ async fn note_route(
                 compression_pending,
             },
         ),
+        Ok(Err(Error::Invalid(message))) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("memory worker failed: {error}"),
+        ),
+    }
+}
+
+async fn edit_route(
+    State(context): State<HttpContext>,
+    Extension(access): Extension<Access>,
+    Extension(binding): Extension<StoreBinding>,
+    request: Request,
+) -> Response {
+    if context.flags.read_only || !matches!(access, Access::Role(Role::Admin)) {
+        return json_error(StatusCode::FORBIDDEN, "this token role cannot edit notes");
+    }
+    let body = match body::to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("could not read request body: {error}"),
+            );
+        }
+    };
+    let payload: EditRequest = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON body: {error}"),
+            );
+        }
+    };
+    let store = binding.name;
+    let result = tokio::task::spawn_blocking(move || -> Result<EditBody, Error> {
+        let memory = context.stores.memory(&store)?;
+        let outcome = memory.edit(payload.id, &payload.text, payload.drop_summaries)?;
+        context.stores.refresh(&memory);
+        let compression_pending = memory.pending_count(None).ok();
+        Ok(EditBody {
+            memory: outcome.memory.into(),
+            summaries: outcome
+                .summaries
+                .into_iter()
+                .map(|summary| CoveringSummaryJson {
+                    block: format!("#{}", summary.block),
+                    text: summary.text,
+                })
+                .collect(),
+            dropped: outcome
+                .dropped
+                .into_iter()
+                .map(|block| format!("#{block}"))
+                .collect(),
+            compression_pending,
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => json_response(StatusCode::OK, &body),
+        Ok(Err(error @ Error::MissingNote { .. })) => {
+            json_error(StatusCode::NOT_FOUND, error.to_string())
+        }
         Ok(Err(Error::Invalid(message))) => json_error(StatusCode::BAD_REQUEST, message),
         Ok(Err(error)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         Err(error) => json_error(

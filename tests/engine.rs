@@ -483,3 +483,422 @@ fn config_changes_are_all_or_nothing_and_do_not_leak_between_stores() {
         .unwrap();
     assert_eq!(second.config().unwrap().wake_lines, 96);
 }
+
+fn settle_named<S: Storage>(memory: &OptMem<S>, label: &str) -> usize {
+    let mut settled = 0;
+    while let Some(request) = memory.next_compression(None).unwrap() {
+        memory
+            .submit_summary(
+                request.block,
+                &request.version,
+                &format!("{label} {}", request.block),
+            )
+            .unwrap();
+        settled += 1;
+    }
+    settled
+}
+
+fn edit_keeps_identity_and_reports_covering<S: Storage>(store: S) {
+    let memory = OptMem::new(store);
+    for i in 0..8 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    assert_eq!(settle_named(&memory, "summary"), 7);
+    memory
+        .configure(&[(ConfigKey::WakeLines, Some(2))])
+        .unwrap();
+    let outcome = memory.edit(2, "  revised  ", false).unwrap();
+    assert_eq!(outcome.memory.id, 2);
+    assert_eq!(outcome.memory.date, day());
+    assert_eq!(outcome.memory.text, "revised");
+    assert!(outcome.dropped.is_empty());
+    let listed: Vec<String> = outcome
+        .summaries
+        .iter()
+        .map(|s| format!("#{}", s.block))
+        .collect();
+    assert_eq!(listed, ["#2-3", "#0-3", "#0-7"]);
+    assert_eq!(outcome.summaries[0].text, "summary 2-3");
+    assert_eq!(outcome.summaries[1].text, "summary 0-3");
+    assert_eq!(outcome.summaries[2].text, "summary 0-7");
+    assert_eq!(memory.len().unwrap(), 8);
+    assert_eq!(memory.recall("revised").unwrap().entries[0].id, 2);
+    assert_eq!(memory.recall("fact 2").unwrap().total_matches, 0);
+    assert_eq!(memory.recall("").unwrap().entries[2].date, day());
+    let view = memory.view(None).unwrap();
+    assert!(view.contains("summary 0-3"));
+    assert!(view.contains("summary 4-7"));
+    assert!(!view.contains("revised"));
+    assert_eq!(
+        memory.zoom(block("0-3")).unwrap()[0].to_string(),
+        "#0-1 summary 0-1"
+    );
+    assert_eq!(
+        memory.zoom(block("4-7")).unwrap()[0].to_string(),
+        "#4-5 summary 4-5"
+    );
+    assert!(matches!(
+        memory.edit(8, "missing", false),
+        Err(Error::MissingNote { id: 8, .. })
+    ));
+    assert!(memory.edit(2, "two\nlines", false).is_err());
+    assert!(memory.edit(2, &"x".repeat(281), false).is_err());
+    assert_eq!(memory.recall("revised").unwrap().total_matches, 1);
+    let blanked = memory.edit(3, "   ", false).unwrap();
+    assert_eq!(blanked.memory.text, "");
+    assert_eq!(blanked.memory.id, 3);
+    assert_eq!(blanked.memory.date, day());
+    assert_eq!(memory.len().unwrap(), 8);
+    assert_eq!(memory.recall("").unwrap().entries[3].text, "");
+    assert_eq!(memory.note(day(), "tail").unwrap().id, 8);
+}
+
+#[test]
+fn edit_keeps_identity_and_reports_covering_in_memory() {
+    edit_keeps_identity_and_reports_covering(MemoryStorage::new());
+}
+
+#[test]
+fn edit_keeps_identity_and_reports_covering_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    edit_keeps_identity_and_reports_covering(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+fn drop_all_covering_blocks<S: Storage>(store: S) {
+    let memory = OptMem::new(store);
+    for i in 0..32 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    while let Some(request) = memory.next_compression(None).unwrap() {
+        if request.block.size() == 32 {
+            break;
+        }
+        memory
+            .submit_summary(
+                request.block,
+                &request.version,
+                &format!("summary {}", request.block),
+            )
+            .unwrap();
+    }
+    memory
+        .configure(&[(ConfigKey::WakeLines, Some(2))])
+        .unwrap();
+    let outcome = memory.edit(1, "changed one", true).unwrap();
+    let blocks: Vec<String> = outcome
+        .dropped
+        .iter()
+        .map(|block| format!("#{block}"))
+        .collect();
+    assert_eq!(blocks, ["#0-1", "#0-3", "#0-7", "#0-15"]);
+    let listed: Vec<String> = outcome
+        .summaries
+        .iter()
+        .map(|s| format!("#{}", s.block))
+        .collect();
+    assert_eq!(listed, ["#0-1", "#0-3", "#0-7", "#0-15"]);
+    assert_eq!(memory.len().unwrap(), 32);
+    assert_eq!(memory.recall("changed one").unwrap().entries[0].id, 1);
+    let view = memory.view(None).unwrap();
+    assert!(view.contains("changed one"));
+    assert!(view.contains("fact 0"));
+    assert!(!view.contains("summary 0-15"));
+    let Wake::Ready(page) = memory.wake(1, None).unwrap() else {
+        panic!("settled tree failed to wake");
+    };
+    assert!(
+        page.entries
+            .iter()
+            .any(|entry| entry.to_string().contains("changed one"))
+    );
+    let due = memory.due_jobs().unwrap();
+    assert!(due.iter().any(|job| job.block == block("0-1")));
+    assert!(due.iter().any(|job| job.block == block("0-15")));
+    assert!(!due.iter().any(|job| job.block == block("0-31")));
+    assert_eq!(
+        memory.zoom(block("16-31")).unwrap()[0].to_string(),
+        "#16-23 summary 16-23"
+    );
+}
+
+#[test]
+fn drop_all_covering_blocks_in_memory() {
+    drop_all_covering_blocks(MemoryStorage::new());
+}
+
+#[test]
+fn drop_all_covering_blocks_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    drop_all_covering_blocks(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+fn edits_change_versions_at_every_level<S: Storage>(store: S) {
+    let memory = OptMem::new(store);
+    for i in 0..32 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    while let Some(request) = memory.next_compression(None).unwrap() {
+        if request.block.size() == 32 {
+            break;
+        }
+        memory
+            .submit_summary(request.block, &request.version, "settled below top")
+            .unwrap();
+    }
+    let jobs = memory.due_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].block, block("0-31"));
+    let old = jobs[0].version.clone();
+    memory.edit(17, "edited under a summary", false).unwrap();
+    let jobs = memory.due_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].block, block("0-31"));
+    assert_ne!(jobs[0].version, old);
+    assert!(matches!(
+        memory.submit_summary(block("0-31"), &old, "stale parent"),
+        Err(Error::StaleVersion { .. })
+    ));
+}
+
+#[test]
+fn edits_change_versions_at_every_level_in_memory() {
+    edits_change_versions_at_every_level(MemoryStorage::new());
+}
+
+#[test]
+fn edits_change_versions_at_every_level_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    edits_change_versions_at_every_level(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+#[test]
+fn edit_refuses_old_versions_and_leaves_non_covering_jobs_alone() {
+    let memory = OptMem::new(MemoryStorage::new());
+    for i in 0..4 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    let before = memory.due_jobs().unwrap();
+    let version_of = |jobs: &[optmem::DueJob], block| {
+        jobs.iter()
+            .find(|job| job.block == block)
+            .unwrap()
+            .version
+            .clone()
+    };
+    let old_pair = version_of(&before, block("0-1"));
+    let old_parent = version_of(&before, block("0-3"));
+    let other_pair = version_of(&before, block("2-3"));
+    memory.edit(0, "changed first", false).unwrap();
+    let after = memory.due_jobs().unwrap();
+    assert_ne!(version_of(&after, block("0-1")), old_pair);
+    assert_ne!(version_of(&after, block("0-3")), old_parent);
+    assert_eq!(version_of(&after, block("2-3")), other_pair);
+    assert!(matches!(
+        memory.submit_summary(block("0-1"), &old_pair, "stale pair"),
+        Err(Error::StaleVersion { .. })
+    ));
+    let pair = version_of(&after, block("0-1"));
+    memory
+        .submit_summary(block("0-1"), &pair, "new pair")
+        .unwrap();
+    let pair2 = version_of(&after, block("2-3"));
+    memory
+        .submit_summary(block("2-3"), &pair2, "other pair")
+        .unwrap();
+    assert!(matches!(
+        memory.submit_summary(block("0-3"), &old_parent, "stale parent"),
+        Err(Error::StaleVersion { .. })
+    ));
+}
+
+#[test]
+fn blank_note_renders_and_wakes_without_renumbering() {
+    let memory = OptMem::new(MemoryStorage::new());
+    for i in 0..3 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    let outcome = memory.edit(1, "", false).unwrap();
+    assert!(outcome.summaries.is_empty());
+    assert_eq!(outcome.memory.text, "");
+    let view = memory.view(Some(3)).unwrap();
+    assert_eq!(view.lines().count(), 3);
+    assert!(view.lines().nth(1).unwrap().starts_with("#1 2026-10-07"));
+    let Wake::Ready(page) = memory.wake(1, None).unwrap() else {
+        panic!("blank note failed to wake");
+    };
+    assert_eq!(page.entries.len(), 3);
+    assert_eq!(page.entries[1].to_string(), "#1 2026-10-07 ");
+    assert_eq!(memory.note(day(), "tail").unwrap().id, 3);
+    assert_eq!(memory.len().unwrap(), 4);
+    assert!(memory.edit(1, "  ", false).unwrap().memory.text.is_empty());
+}
+
+fn settle_sparse_gap<S: Storage>(store: S) -> OptMem<S> {
+    let memory = OptMem::new(store);
+    for i in 0..8 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    assert_eq!(settle_named(&memory, "summary"), 7);
+    memory
+}
+
+fn gap_pending_and_middle_forget<S: Storage>(store: S) {
+    let memory = settle_sparse_gap(store);
+    let outcome = memory.edit(3, "edited", true).unwrap();
+    assert_eq!(
+        outcome
+            .dropped
+            .iter()
+            .map(|b| format!("#{b}"))
+            .collect::<Vec<_>>(),
+        ["#2-3", "#0-3", "#0-7"]
+    );
+    let due = memory.due_jobs().unwrap();
+    assert_eq!(
+        due.iter().map(|job| job.block).collect::<Vec<_>>(),
+        [block("2-3"), block("0-3"), block("0-7")]
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 3);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("2-3"));
+    assert_eq!(request.remaining, 2);
+
+    let error = memory.forget(block("2-3")).unwrap_err();
+    assert!(matches!(error, Error::Invalid(ref message) if message.contains("No summary at 2-3")));
+    {
+        let mut tx = memory.storage().transaction().unwrap();
+        assert_eq!(tx.summary_count(2).unwrap(), 3);
+        assert_eq!(tx.summary_count(4).unwrap(), 1);
+        assert_eq!(tx.summary_count(8).unwrap(), 0);
+    }
+    let gone = memory.forget(block("0-1")).unwrap();
+    assert_eq!(
+        gone.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        ["0-1", "4-5", "6-7", "4-7"]
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 7);
+}
+
+#[test]
+fn gap_pending_and_middle_forget_in_memory() {
+    gap_pending_and_middle_forget(MemoryStorage::new());
+}
+
+#[test]
+fn gap_pending_and_middle_forget_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    gap_pending_and_middle_forget(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+fn gap_forget_present_after_gap<S: Storage>(store: S) {
+    let memory = settle_sparse_gap(store);
+    memory.edit(3, "edited", true).unwrap();
+    let gone = memory.forget(block("6-7")).unwrap();
+    assert_eq!(
+        gone.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        ["6-7", "4-7"]
+    );
+    {
+        let mut tx = memory.storage().transaction().unwrap();
+        assert_eq!(tx.summary_count(2).unwrap(), 2);
+        assert_eq!(tx.summary_count(4).unwrap(), 0);
+        assert_eq!(tx.summary_count(8).unwrap(), 0);
+    }
+    let gone = memory.forget(block("4-5")).unwrap();
+    assert_eq!(
+        gone.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        ["4-5"]
+    );
+    let error = memory.forget(block("4-5")).unwrap_err();
+    assert!(matches!(error, Error::Invalid(ref message) if message.contains("No summary at 4-5")));
+}
+
+#[test]
+fn gap_forget_present_after_gap_in_memory() {
+    gap_forget_present_after_gap(MemoryStorage::new());
+}
+
+#[test]
+fn gap_forget_present_after_gap_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    gap_forget_present_after_gap(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+fn gap_last_drop_and_submit<S: Storage>(store: S) {
+    let memory = settle_sparse_gap(store);
+    let outcome = memory.edit(7, "last edited", true).unwrap();
+    assert_eq!(
+        outcome
+            .dropped
+            .iter()
+            .map(|b| format!("#{b}"))
+            .collect::<Vec<_>>(),
+        ["#6-7", "#4-7", "#0-7"]
+    );
+    let due = memory.due_jobs().unwrap();
+    assert_eq!(
+        due.iter().map(|job| job.block).collect::<Vec<_>>(),
+        [block("6-7"), block("4-7"), block("0-7")]
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 3);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("6-7"));
+    assert_eq!(request.remaining, 2);
+
+    let version = |block| {
+        memory
+            .current_version(block)
+            .unwrap()
+            .expect("block is due")
+    };
+    assert!(matches!(
+        memory.submit_summary(block("0-7"), &version(block("0-7")), "wrong next"),
+        Err(Error::WrongBlock { requested, next })
+            if requested == block("0-7") && next == block("6-7")
+    ));
+    assert_eq!(
+        memory
+            .submit_summary(block("6-7"), &version(block("6-7")), "rebuilt pair")
+            .unwrap(),
+        SummaryStatus::Saved
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 2);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("4-7"));
+    assert_eq!(request.remaining, 1);
+    memory
+        .submit_summary(block("4-7"), &version(block("4-7")), "rebuilt half")
+        .unwrap();
+    memory
+        .submit_summary(block("0-7"), &version(block("0-7")), "rebuilt top")
+        .unwrap();
+    assert_eq!(memory.pending_count(None).unwrap(), 0);
+    assert!(memory.next_compression(None).unwrap().is_none());
+}
+
+#[test]
+fn gap_last_drop_and_submit_in_memory() {
+    gap_last_drop_and_submit(MemoryStorage::new());
+}
+
+#[test]
+fn gap_last_drop_and_submit_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    gap_last_drop_and_submit(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+#[test]
+fn gap_on_four_notes_reports_one_compression_remaining() {
+    let memory = OptMem::new(MemoryStorage::new());
+    for i in 0..4 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    assert_eq!(settle_named(&memory, "summary"), 3);
+    memory.edit(1, "edited", true).unwrap();
+    assert_eq!(memory.due_jobs().unwrap().len(), 2);
+    assert_eq!(memory.pending_count(None).unwrap(), 2);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("0-1"));
+    assert_eq!(request.remaining, 1);
+}
