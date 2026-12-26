@@ -3,7 +3,7 @@ use std::{io::Cursor, sync::Arc};
 use chrono::NaiveDate;
 use optmem::{
     Block, ConfigKey, Error, MemoryView, OptMem, SummaryStatus, Wake, cover,
-    storage::{FileStorage, MemoryStorage, Storage},
+    storage::{MemoryStorage, SqliteStorage, Storage},
 };
 
 fn day() -> NaiveDate {
@@ -111,9 +111,9 @@ fn in_memory_backend_conformance() {
 }
 
 #[test]
-fn file_backend_conformance() {
+fn sqlite_backend_conformance() {
     let temp = tempfile::tempdir().unwrap();
-    exercise_backend(FileStorage::initialize(temp.path()).unwrap());
+    exercise_backend(SqliteStorage::initialize(temp.path()).unwrap());
 }
 
 #[test]

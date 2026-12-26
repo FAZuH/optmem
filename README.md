@@ -38,9 +38,9 @@ harness maintenance is planned, not implemented. `forget` is an optional repair
 operation for bad summaries; it leaves the original notes intact so the affected
 summaries can be rebuilt.
 
-The Rust library keeps this algorithm independent of storage. The CLI uses files,
-but harnesses can provide an in-memory, database, or remote backend through the
-storage traits.
+The Rust library keeps this algorithm independent of storage. The CLI and MCP
+server keep memories in SQLite, and harnesses can provide another backend through
+the storage traits.
 
 ## CLI
 
@@ -87,6 +87,7 @@ cannot accidentally switch identity.
 | `memo forget 16-31` | Drop a summary, later summaries at that level, and dependent ancestors |
 | `memo config [NAME=VALUE ...]` | Show/edit user settings, including `storage_dir`; `NAME=` resets |
 | `memo import FILE` | Append dated `YYYY-MM-DD <text>` lines, validated before writing |
+| `memo migrate` | Convert an old `LOG.txt` memory to `optmem.db`; see [Migrating](#migrating) |
 
 Sizes: `WAKE_LINES=96`, `ENTRY_CHARS=280`, `PART_CHARS=20000`, `PART_LINES=500`.
 Changing the reading budget does not recompute stored summaries. All sizes must
@@ -107,7 +108,7 @@ Both `memo` and `optmem-mcp` read the same TOML user config:
 `$XDG_CONFIG_HOME/optmem/config.toml`, defaulting to `~/.config/optmem/config.toml`.
 New memory data defaults to `$XDG_DATA_HOME/optmem/memory`, or
 `~/.local/share/optmem/memory`. Relative XDG environment paths are ignored. Config
-and data are separate; new stores do not get a per-store config file.
+and data are separate: sizes are set in the user config.
 
 An example config:
 
@@ -150,13 +151,40 @@ when written.
 The CLI reloads settings each command; restart a long-running MCP server after
 editing its settings.
 
-With no user config and no explicit XDG data-home override, an existing
-`~/.optmem/memory/LOG.txt` is recognized and retained as the identity. Its legacy
-sizes are copied into the user config on initialization, leaving the log, tree,
-and old config untouched. Once the user config exists it is authoritative; an
-omitted/reset setting uses today's tool default, not an old per-store override.
-If both legacy and XDG identities exist without an explicit selection, the tool
-refuses to choose. No automatic move or deletion is performed.
+With no user config and no explicit XDG data-home override, a memory in
+`~/.optmem/memory` (`optmem.db`, or a `LOG.txt` still to migrate) is recognized
+and retained as the identity. Sizes stored with it, including those `migrate`
+carried over, are copied into the user config on initialization. Once the user
+config exists it is authoritative; an omitted/reset setting uses today's tool
+default, not a stored one. If both that directory and the XDG default hold a
+memory without an explicit selection, the tool refuses to choose. No automatic
+move or deletion is performed.
+
+## Migrating
+
+Earlier versions kept a memory in `LOG.txt`, `TREE/` and `config`. Such a
+directory is refused until it is converted:
+
+1. Stop every older `memo` and `optmem-mcp` that uses the memory, and install the
+   new ones.
+2. Run `memo migrate`, with the same `--config`, `--memory-dir` or `MEMORY_DIR`
+   you normally use.
+3. Run `memo wake` and check the result.
+
+`migrate` writes `optmem.db` beside the old files and leaves them unchanged. It
+keeps note ids, dates, text, summaries and the sizes in `config`. It migrates
+everything or nothing, and refuses when `optmem.db` already holds data.
+
+- A corrupt note or an unreadable `config` line stops it. The message names the
+  record or line; repair that and run it again.
+- An incomplete last record, left by an interrupted write, is left out and
+  reported, as the old version would have cut it off.
+- A corrupt summary is carried over still marked corrupt and reported. Rebuild it
+  with `memo forget` and `memo nap`.
+
+If an old binary writes to `LOG.txt` afterwards, those notes are not in
+`optmem.db`, and each command that opens the memory warns on stderr. Add them
+again with `memo note`, then move `LOG.txt` away.
 
 ### Generated instruction snapshot
 
@@ -207,36 +235,40 @@ and database backends and never consults HOME. `OptMem::new(storage)` retains
 backend-local config behavior for compatibility; `configure` applies only in that
 mode. User config helpers are separate in `optmem::settings::AppSettings`.
 `AppSettings::config()` supplies user sizes without looking at a storage directory,
-so database and in-memory integrations can use the same settings as file backends.
+so in-memory and remote integrations can use the same settings as `memo`.
 
 ## Storage
 
-- `FileStorage::initialize(path)` explicitly creates an identity.
-- `FileStorage::open(path)` opens an existing identity.
+- `SqliteStorage::initialize(path)` explicitly creates an identity.
+- `SqliteStorage::open(path)` opens an existing identity.
+- `SqliteStorage::migrate(path)` converts an old-format one.
 - `MemoryStorage::new()` is thread-safe, isolated and entirely in-memory.
 - Implement `Storage` and `StorageTransaction` for a database, remote service,
   or another backend. Both traits are object-safe; `Box<dyn Storage>` and
   `Arc<dyn Storage>` work with the engine.
 
-The backend supplies an exclusive transaction guard for a consistent view of
-entries, summary levels and configuration. Each raw ID is its immutable position;
-each summary level is a dense prefix of blocks in order. The interface exposes
-range reads, append-only writes, summary suffix truncation, and configuration.
-Guard lifetime serializes operations; it is **not** a rollback journal. Successful
-writes must be durable before returning, and an I/O failure may leave earlier
-completed writes. Backend implementers must preserve these contracts and serialize
-all handles to the same identity, including separate processes when applicable.
-See the trait documentation in `src/storage/mod.rs` for the complete contract.
+The backend supplies an exclusive transaction for a consistent view of entries,
+summary levels and configuration. Each raw ID is its immutable position; each
+summary level is a dense prefix of blocks in order. The interface exposes range
+reads, append-only writes, summary suffix truncation, and configuration.
+`commit` persists all of a transaction's writes, durably by the time it returns;
+dropping it without `commit` persists none. Backend implementers must preserve
+these contracts and serialize all handles to the same identity, including
+separate processes when applicable. See the trait documentation in
+`src/storage/mod.rs` for the complete contract.
 
-The file backend retains the original `LOG.txt` (320-byte records), `TREE/<size>`
-(288-byte records), and support for reading/writing the legacy `config` format.
-Existing memory files need no migration. The CLI and server use the XDG user
-config instead; initializing a new store does not write local size settings.
-It uses the original `.lock` advisory lock, synchronizes writes, repairs incomplete
-trailing records before append, and reports corrupt summaries with a recoverable
-block ID. Forgetting summaries never changes the raw log. Readers also lock, so concurrent Rust operations cannot
-see a partially updated tree; long recalls serialize writers. The original Python
-tool does not lock its reads, so this reader guarantee applies to Rust clients.
+`SqliteStorage` keeps a memory in `optmem.db` in the store directory, using
+SQLite (bundled, so none needs to be installed) in WAL mode. Transactions take
+the database's write lock: processes take turns, waiting up to a minute for a
+busy database. The schema has a version; a database from a newer version is
+refused. Forgetting summaries never changes notes.
+
+The store directory must be on a local filesystem: **network filesystems are not
+supported**, because WAL needs shared memory. To share a memory between machines,
+run the [HTTP server](#remote-over-http) on one of them. While the database is in
+use, recent writes are in `optmem.db-wal`, so do not copy `optmem.db` alone: back
+it up with `sqlite3 optmem.db ".backup backup.db"`, or stop every user first.
+Also stop them before replacing or restoring the file.
 
 ## Agent Tools
 
@@ -416,7 +448,8 @@ with an old session ID gets `404`, and the client has to initialize again. The
 memory on disk is unaffected.
 
 Ctrl-C or, on Unix, SIGTERM stops the server. Client streams end at once, and
-requests still unfinished after 5 seconds are dropped.
+requests still unfinished after 5 seconds are dropped. A write cut off this way,
+for example one waiting for a busy database, is saved whole or not at all.
 
 Client configuration (the surrounding format is client-specific):
 
@@ -442,21 +475,17 @@ cargo fmt --all --check
 
 Tests cover both backends, block geometry, a synthetic history, summary ordering,
 forget/rebuild, pagination snapshots, bounded searches, UTF-8, invalid imports,
-process concurrency, idempotent initialization, and interrupted/corrupt records.
+rolled-back writes, process concurrency, idempotent initialization, corrupt
+records, and migration from the old format.
 Agent-tool tests also validate MCP serialization, generated input/output schemas,
 permission enforcement, recoverable errors, and successful post-save receipts.
 Settings tests cover XDG paths, plain PATH-based commands, user-config precedence,
-byte limits shared by both binaries, atomic edits, and legacy identity adoption.
+byte limits shared by both binaries, atomic edits, and old-directory adoption.
 MCP tests use a real rmcp client over duplex streams and launch the actual stdio
 binary to verify initialization, shared handlers, restart persistence, permissions,
 protocol errors, and shutdown on client disconnect. HTTP tests launch the binary on
 loopback and check bearer, `Host` and path rejection, startup refusals, notes
-through a real client, and shutdown while clients are connected.
-Optional differential tests check the original implementation's cover math and
-read/write interoperability:
+through a real client, and shutdown while clients are connected or a call waits
+for a busy database.
 
-```sh
-OPTMEM_PYTHON=/path/to/OptMem/memo cargo test --test python_compat -- --ignored
-```
-
-This port is based on the Python implementation at upstream commit `1fb164c`.
+The memory design follows the Python OptMem at upstream commit `1fb164c`.

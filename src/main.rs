@@ -10,7 +10,8 @@ use chrono::Local;
 use clap::{Parser, Subcommand};
 use optmem::{
     Block, CompressionRequest, ConfigKey, Error, OptMem, Result, SummaryStatus, Wake, instructions,
-    settings::AppSettings, storage::FileStorage,
+    settings::AppSettings,
+    storage::{DATABASE_FILE, SqliteStorage},
 };
 
 #[derive(Parser)]
@@ -65,6 +66,8 @@ enum Command {
     Config { changes: Vec<String> },
     /// Bulk append dated lines: YYYY-MM-DD followed by text
     Import { file: PathBuf },
+    /// Convert an old-format memory (LOG.txt, TREE/) to optmem.db, keeping the old files
+    Migrate,
 }
 
 fn main() -> ExitCode {
@@ -120,7 +123,9 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
             settings.update(changes, cli.memory_dir.as_deref())?
         };
         let dir = settings.storage_dir(cli.memory_dir.as_deref())?;
-        let config = settings.memory_config(&dir)?;
+        let config = settings
+            .memory_config(&dir)
+            .map_err(|e| recovery(e, &me(&cli, &settings, &dir, None)))?;
         writeln!(
             out,
             "config_file  {}\nstorage_dir  {}",
@@ -149,33 +154,26 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
     }
     let dir = settings.storage_dir(cli.memory_dir.as_deref())?;
     let instruction_path = settings.instruction_path(cli.instruction_path.as_deref())?;
-    let mut me = String::from("memo");
-    if cli.config_file.is_some() {
-        write!(me, " --config {}", shell_quote(settings.path())).unwrap();
-    }
-    if cli.memory_dir.is_some() {
-        write!(me, " --memory-dir {}", shell_quote(&dir)).unwrap();
-    }
-    if let Some(path) = &instruction_path {
-        write!(me, " --instruction-path {}", shell_quote(path)).unwrap();
+    let me = me(&cli, &settings, &dir, instruction_path.as_deref());
+    if matches!(cli.command, Command::Migrate) {
+        migrate(&dir, &me, out)?;
+        return Ok(true);
     }
     let fresh = !dir.is_dir();
     let storage = if matches!(cli.command, Command::Init) {
-        FileStorage::initialize(&dir)?
+        SqliteStorage::initialize(&dir)
     } else {
-        FileStorage::open(&dir).map_err(|e| match e {
-            Error::MissingStore(_) => Error::Invalid(format!("No memory at {}.\nTo create one, run: {me} init\nTo use an existing one, point MEMORY_DIR at it.", dir.display())),
-            other => other,
-        })?
-    };
-    let config = settings.memory_config(&dir)?;
+        SqliteStorage::open(&dir)
+    }
+    .map_err(|e| recovery(e, &me))?;
+    let config = settings.memory_config(&dir).map_err(|e| recovery(e, &me))?;
     let settings = if matches!(cli.command, Command::Init) {
         settings.initialize(&dir, &config)?
     } else {
         settings
     };
     let memory = OptMem::with_config(storage, config)?;
-    let refresh = |memory: &OptMem<FileStorage>| -> Result<()> {
+    let refresh = |memory: &OptMem<SqliteStorage>| -> Result<()> {
         match &instruction_path {
             Some(path) => instructions::refresh(memory, path),
             None => Ok(()),
@@ -335,8 +333,8 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
             .unwrap();
             refresh(&memory)?;
         }
-        Command::Config { .. } => {
-            unreachable!("config is handled without opening storage");
+        Command::Config { .. } | Command::Migrate => {
+            unreachable!("handled without opening storage");
         }
         Command::Import { file } => {
             let source = File::open(&file).map_err(|source| Error::Io { path: file, source })?;
@@ -363,8 +361,53 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
     Ok(true)
 }
 
+/// The command to repeat, keeping the flags that selected this memory.
+fn me(cli: &Cli, settings: &AppSettings, dir: &Path, instruction_path: Option<&Path>) -> String {
+    let mut me = String::from("memo");
+    if cli.config_file.is_some() {
+        write!(me, " --config {}", shell_quote(settings.path())).unwrap();
+    }
+    if cli.memory_dir.is_some() {
+        write!(me, " --memory-dir {}", shell_quote(dir)).unwrap();
+    }
+    if let Some(path) = instruction_path {
+        write!(me, " --instruction-path {}", shell_quote(path)).unwrap();
+    }
+    me
+}
+
+fn migrate(dir: &Path, me: &str, out: &mut String) -> Result<()> {
+    let report = SqliteStorage::migrate(dir).map_err(|e| match e {
+        Error::CorruptLog { .. } => Error::Invalid(format!(
+            "{e}\nNothing was migrated. Repair that record in {}, then run: {me} migrate",
+            dir.join("LOG.txt").display()
+        )),
+        other => recovery(other, me),
+    })?;
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    writeln!(
+        out,
+        "Migrated {} and {} into {}.\nThe old files are unchanged. Stop every older memo binary: notes it writes now are not read.",
+        plural(report.memories, "memory"),
+        plural(report.summaries, "summary"),
+        dir.join(DATABASE_FILE).display()
+    )
+    .unwrap();
+    Ok(())
+}
+
 fn recovery(error: Error, me: &str) -> Error {
     match error {
+        Error::MissingStore(dir) => Error::Invalid(format!(
+            "No memory at {}.\nTo create one, run: {me} init\nTo use an existing one, point MEMORY_DIR at it.",
+            dir.display()
+        )),
+        Error::Unmigrated(dir) => Error::Invalid(format!(
+            "{} holds a memory in the old format (LOG.txt) that is not in {DATABASE_FILE}.\nConvert it with: {me} migrate",
+            dir.display()
+        )),
         Error::CorruptSummary { block, reason } => Error::Invalid(format!(
             "The summary of #{block} is {reason}. Run: {me} forget {block}"
         )),

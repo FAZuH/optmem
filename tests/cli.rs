@@ -3,6 +3,12 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use optmem::{OptMem, storage::SqliteStorage};
+
+fn open(dir: &std::path::Path) -> OptMem<SqliteStorage> {
+    OptMem::new(SqliteStorage::open(dir).unwrap())
+}
+
 fn run(dir: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_memo"))
         .env_remove("OPTMEM_CONFIG")
@@ -87,7 +93,7 @@ fn missing_default_store_and_memory_dir_environment() {
     assert!(home.path().join(".config/optmem/config.toml").exists());
     assert!(
         home.path()
-            .join(".local/share/optmem/memory/LOG.txt")
+            .join(".local/share/optmem/memory/optmem.db")
             .exists()
     );
     assert!(
@@ -106,35 +112,70 @@ fn missing_default_store_and_memory_dir_environment() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(selected.join("LOG.txt").exists());
+    assert!(selected.join("optmem.db").exists());
+}
+
+fn spawn(dir: &std::path::Path, args: &[&str]) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_memo"))
+        .env_remove("OPTMEM_CONFIG")
+        .env("XDG_CONFIG_HOME", dir.join(".test-config"))
+        .env("XDG_DATA_HOME", dir.join(".test-data"))
+        .env("MEMORY_DIR", dir)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn assert_all_succeed(children: Vec<std::process::Child>) {
+    for child in children {
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+    }
 }
 
 #[test]
-fn multiple_processes_append_without_id_collisions() {
+fn processes_creating_the_same_memory_at_once_all_succeed() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+
+    assert_all_succeed((0..8).map(|_| spawn(&dir, &["init"])).collect());
+
+    assert_eq!(open(&dir).len().unwrap(), 0);
+}
+
+#[test]
+fn processes_writing_at_once_lose_nothing_and_keep_ids_contiguous() {
     let temp = tempfile::tempdir().unwrap();
     assert!(run(temp.path(), &["init"]).status.success());
-    let mut children: Vec<_> = (0..16)
-        .map(|i| {
-            Command::new(env!("CARGO_BIN_EXE_memo"))
-                .env_remove("OPTMEM_CONFIG")
-                .env("XDG_CONFIG_HOME", temp.path().join(".test-config"))
-                .env("XDG_DATA_HOME", temp.path().join(".test-data"))
-                .env("MEMORY_DIR", temp.path())
-                .args(["note", &format!("parallel note {i}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        })
-        .collect();
-    for child in &mut children {
-        assert!(child.wait().unwrap().success());
-    }
-    let bytes = fs::read(temp.path().join("LOG.txt")).unwrap();
-    assert_eq!(bytes.len(), 16 * 320);
-    for (i, record) in bytes.as_chunks::<320>().0.iter().enumerate() {
-        assert!(record.starts_with(format!("#{i} ").as_bytes()));
-    }
+    let batch = |name: &str| {
+        let path = temp.path().join(name);
+        let text: String = (0..100)
+            .map(|i| format!("2099-01-01 {name} {i}\n"))
+            .collect();
+        fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (left, right) = (batch("left"), batch("right"));
+    let mut children = vec![
+        spawn(temp.path(), &["import", &left]),
+        spawn(temp.path(), &["import", &right]),
+    ];
+    children.extend((0..16).map(|i| spawn(temp.path(), &["note", &format!("single {i}")])));
+
+    assert_all_succeed(children);
+
+    let memory = open(temp.path());
+    let entries = memory.recall("").unwrap().entries;
+    assert_eq!(
+        entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+        (0..216).collect::<Vec<_>>()
+    );
+    let mut texts: Vec<_> = entries.into_iter().map(|e| e.text).collect();
+    texts.sort_unstable();
+    texts.dedup();
+    assert_eq!(texts.len(), 216);
 }
 
 #[cfg(unix)]
@@ -205,7 +246,7 @@ fn cli_paging_refuses_missing_summaries_and_uses_snapshot() {
 fn saved_note_is_acknowledged_even_if_next_prompt_is_corrupt() {
     let temp = tempfile::tempdir().unwrap();
     run(temp.path(), &["init"]);
-    let memory = optmem::OptMem::new(optmem::storage::FileStorage::open(temp.path()).unwrap());
+    let memory = open(temp.path());
     for i in 0..32 {
         memory
             .note(
@@ -221,9 +262,10 @@ fn saved_note_is_acknowledged_even_if_next_prompt_is_corrupt() {
         }
         memory.submit_summary(request.block, "settled").unwrap();
     }
-    let mut bytes = fs::read(temp.path().join("TREE/16")).unwrap();
-    bytes[..287].fill(b' ');
-    fs::write(temp.path().join("TREE/16"), bytes).unwrap();
+    rusqlite::Connection::open(temp.path().join("optmem.db"))
+        .unwrap()
+        .execute("UPDATE summaries SET text = '' WHERE size = 16", [])
+        .unwrap();
     let result = run(temp.path(), &["note", "this was still saved"]);
     assert!(!result.status.success());
     assert!(stdout(&result).contains("Saved as #32."));

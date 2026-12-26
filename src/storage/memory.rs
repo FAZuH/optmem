@@ -26,8 +26,38 @@ impl MemoryStorage {
     }
 }
 
+/// How to reverse one write.
+enum Undo {
+    Entries { len: usize },
+    Append { size: u64 },
+    Truncate { size: u64, removed: Vec<String> },
+    Config(ConfigOverrides),
+}
+
 struct Transaction<'a> {
     state: MutexGuard<'a, State>,
+    undo: Vec<Undo>,
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        while let Some(undo) = self.undo.pop() {
+            match undo {
+                Undo::Entries { len } => self.state.entries.truncate(len),
+                Undo::Append { size } => {
+                    self.state.summaries.entry(size).or_default().pop();
+                }
+                Undo::Truncate { size, removed } => {
+                    self.state
+                        .summaries
+                        .entry(size)
+                        .or_default()
+                        .extend(removed);
+                }
+                Undo::Config(config) => self.state.config = config,
+            }
+        }
+    }
 }
 
 impl Storage for MemoryStorage {
@@ -36,7 +66,10 @@ impl Storage for MemoryStorage {
             .state
             .lock()
             .map_err(|_| Error::Storage("in-memory lock poisoned".into()))?;
-        Ok(Box::new(Transaction { state }))
+        Ok(Box::new(Transaction {
+            state,
+            undo: Vec::new(),
+        }))
     }
 }
 
@@ -51,7 +84,9 @@ impl StorageTransaction for Transaction<'_> {
         Ok(self.state.entries[lo as usize..hi as usize].to_vec())
     }
     fn append_entries(&mut self, entries: &[NewMemory]) -> Result<u64> {
-        let base = self.state.entries.len() as u64;
+        let len = self.state.entries.len();
+        let base = len as u64;
+        self.undo.push(Undo::Entries { len });
         self.state
             .entries
             .extend(entries.iter().enumerate().map(|(i, e)| Memory {
@@ -87,6 +122,7 @@ impl StorageTransaction for Transaction<'_> {
             ));
         }
         level.push(text.to_owned());
+        self.undo.push(Undo::Append { size: block.size() });
         Ok(())
     }
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()> {
@@ -94,7 +130,8 @@ impl StorageTransaction for Transaction<'_> {
         if let Some(level) = self.state.summaries.get_mut(&size)
             && keep < level.len() as u64
         {
-            level.truncate(keep as usize);
+            let removed = level.split_off(keep as usize);
+            self.undo.push(Undo::Truncate { size, removed });
         }
         Ok(())
     }
@@ -103,7 +140,12 @@ impl StorageTransaction for Transaction<'_> {
     }
     fn write_config(&mut self, overrides: &ConfigOverrides) -> Result<()> {
         Config::from_overrides(overrides)?;
-        self.state.config = overrides.clone();
+        let previous = std::mem::replace(&mut self.state.config, overrides.clone());
+        self.undo.push(Undo::Config(previous));
+        Ok(())
+    }
+    fn commit(mut self: Box<Self>) -> Result<()> {
+        self.undo.clear();
         Ok(())
     }
 }

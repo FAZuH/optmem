@@ -18,7 +18,7 @@ use axum::{
     routing::get,
 };
 use clap::{Parser, ValueEnum};
-use optmem::{Error, OptMem, settings::AppSettings, storage::FileStorage};
+use optmem::{Error, OptMem, settings::AppSettings, storage::SqliteStorage};
 use optmem_agent::{MemoryTools, ToolPolicy};
 use optmem_mcp::OptMemServer;
 use rmcp::{
@@ -114,13 +114,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn open_memory(cli: &Cli) -> Result<MemoryTools<FileStorage>, Box<dyn std::error::Error>> {
+fn open_memory(cli: &Cli) -> Result<MemoryTools<SqliteStorage>, Box<dyn std::error::Error>> {
     let settings = AppSettings::load(cli.config_file.clone())?;
     let path = settings.storage_dir(cli.memory_dir.as_deref())?;
     let storage = if cli.init {
-        FileStorage::initialize(&path)?
+        SqliteStorage::initialize(&path)?
     } else {
-        FileStorage::open(&path).map_err(|error| match error {
+        SqliteStorage::open(&path).map_err(|error| match error {
             Error::MissingStore(_) => Error::Invalid(format!(
                 "No memory at {}. Initialize it with memo init, or start this server with --init.",
                 path.display()
@@ -148,7 +148,7 @@ fn open_memory(cli: &Cli) -> Result<MemoryTools<FileStorage>, Box<dyn std::error
         .with_instruction_path(instruction_path))
 }
 
-async fn serve_stdio(tools: MemoryTools<FileStorage>) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve_stdio(tools: MemoryTools<SqliteStorage>) -> Result<(), Box<dyn std::error::Error>> {
     let service = OptMemServer::new(tools).serve(stdio()).await?;
     let cancellation = service.cancellation_token();
     tokio::select! {
@@ -178,7 +178,7 @@ async fn shutdown_signal() -> std::io::Result<()> {
 
 async fn serve_http(
     cli: Cli,
-    tools: MemoryTools<FileStorage>,
+    tools: MemoryTools<SqliteStorage>,
     token: Option<Arc<str>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(cli.bind).await?;

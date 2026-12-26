@@ -101,6 +101,7 @@ impl<S: Storage> OptMem<S> {
             }
         }
         tx.write_config(&overrides)?;
+        tx.commit()?;
         Ok(overrides)
     }
 
@@ -113,6 +114,7 @@ impl<S: Storage> OptMem<S> {
             date,
             text: text.clone(),
         }])?;
+        tx.commit()?;
         Ok(Memory { id, date, text })
     }
 
@@ -159,6 +161,7 @@ impl<S: Storage> OptMem<S> {
         let first_id = tx.append_entries(&entries)?;
         let count = entries.len() as u64;
         let pending = pending_count(&mut *tx, first_id + count)?;
+        tx.commit()?;
         Ok(ImportResult {
             first_id,
             count,
@@ -205,11 +208,12 @@ impl<S: Storage> OptMem<S> {
             compression_sources(&mut *tx, block)?;
         }
         tx.append_summary(block, &text)?;
+        tx.commit()?;
         Ok(SummaryStatus::Saved)
     }
 
-    /// Drop this level's suffix and all ancestor suffixes. The raw log is untouched.
-    /// Ancestors are invalidated first so a failed truncate cannot leave a stale parent.
+    /// Drop this level's suffix and all ancestor suffixes together. The raw log is
+    /// untouched.
     pub fn forget(&self, block: Block) -> Result<Vec<Block>> {
         block.require_summary()?;
         let mut tx = self.storage.transaction()?;
@@ -238,6 +242,7 @@ impl<S: Storage> OptMem<S> {
         for (size, keep) in levels.into_iter().rev() {
             tx.truncate_summaries(size, keep)?;
         }
+        tx.commit()?;
         Ok(gone)
     }
 
