@@ -1,13 +1,16 @@
-use std::{process::Stdio, time::Duration};
+use std::process::Stdio;
+use std::time::Duration;
 
 use optmem_agent::CallToolRequestParams;
-use rmcp::{RoleClient, ServiceExt, service::RunningService};
-use serde_json::{Value, json};
-use tokio::{
-    io::AsyncReadExt,
-    process::{Child, Command},
-    time::timeout,
-};
+use rmcp::RoleClient;
+use rmcp::ServiceExt;
+use rmcp::service::RunningService;
+use serde_json::Value;
+use serde_json::json;
+use tokio::io::AsyncReadExt;
+use tokio::process::Child;
+use tokio::process::Command;
+use tokio::time::timeout;
 
 fn stored_notes(dir: &std::path::Path) -> u64 {
     optmem::OptMem::new(optmem::storage::SqliteStorage::open(dir).unwrap())

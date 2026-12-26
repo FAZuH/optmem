@@ -4,11 +4,18 @@
 //! instruction file, so a harness can load it on every session and after
 //! compaction without holding a memory connection open.
 
-use std::{fs, io::Write, path::Path};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
 
 use tempfile::NamedTempFile;
 
-use crate::{Error, OptMem, Result, Wake, error::io, storage::Storage};
+use crate::Error;
+use crate::OptMem;
+use crate::Result;
+use crate::Wake;
+use crate::error::io;
+use crate::storage::Storage;
 
 const HEADER: &str = "\
 # Memory snapshot

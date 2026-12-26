@@ -1,18 +1,27 @@
-use std::{
-    fmt::Write as _,
-    fs::File,
-    io::{self, BufReader, Write},
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::BufReader;
+use std::io::Write;
+use std::io::{self};
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use chrono::Local;
-use clap::{Parser, Subcommand};
-use optmem::{
-    Block, CompressionRequest, ConfigKey, Error, OptMem, Result, SummaryStatus, Wake, instructions,
-    settings::AppSettings,
-    storage::{DATABASE_FILE, SqliteStorage},
-};
+use clap::Parser;
+use clap::Subcommand;
+use optmem::Block;
+use optmem::CompressionRequest;
+use optmem::ConfigKey;
+use optmem::Error;
+use optmem::OptMem;
+use optmem::Result;
+use optmem::SummaryStatus;
+use optmem::Wake;
+use optmem::instructions;
+use optmem::settings::AppSettings;
+use optmem::storage::DATABASE_FILE;
+use optmem::storage::SqliteStorage;
 
 #[derive(Parser)]
 #[command(

@@ -1,24 +1,29 @@
 //! Shared XDG user configuration for memo and optmem-mcp. The engine itself never
 //! consults the environment; callers explicitly pass the resulting Config.
 
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Component, Path, PathBuf},
-};
-
-use fs2::FileExt;
-use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::{self};
+use std::io::Write;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+
+use fs2::FileExt;
+use serde::Deserialize;
+use serde::Serialize;
 #[cfg(unix)]
 use xdg::BaseDirectories;
 
-use crate::{
-    Config, ConfigKey, ConfigOverrides, Error, Result,
-    error::io,
-    storage::{holds_memory, stored_config_in},
-};
+use crate::Config;
+use crate::ConfigKey;
+use crate::ConfigOverrides;
+use crate::Error;
+use crate::Result;
+use crate::error::io;
+use crate::storage::holds_memory;
+use crate::storage::stored_config_in;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

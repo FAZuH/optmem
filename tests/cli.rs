@@ -1,9 +1,11 @@
-use std::{
-    fs,
-    process::{Command, Output, Stdio},
-};
+use std::fs;
+use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
 
-use optmem::{ConfigKey, OptMem, storage::SqliteStorage};
+use optmem::ConfigKey;
+use optmem::OptMem;
+use optmem::storage::SqliteStorage;
 
 fn open(dir: &std::path::Path) -> OptMem<SqliteStorage> {
     OptMem::new(SqliteStorage::open(dir).unwrap())

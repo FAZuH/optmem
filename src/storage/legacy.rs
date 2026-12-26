@@ -1,17 +1,22 @@
 //! Read-only reader of the fixed-width format that preceded `optmem.db`, used by
 //! migration alone. It never changes `LOG.txt`, `TREE/` or `config`.
 
-use std::{
-    fs::{self, File, OpenOptions},
-    path::Path,
-};
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::{self};
+use std::path::Path;
 
 use fs2::FileExt;
 
-use crate::{
-    Block, ConfigKey, ConfigOverrides, Error, Memory, Result, error::io, parse_date,
-    storage::check_level,
-};
+use crate::Block;
+use crate::ConfigKey;
+use crate::ConfigOverrides;
+use crate::Error;
+use crate::Memory;
+use crate::Result;
+use crate::error::io;
+use crate::parse_date;
+use crate::storage::check_level;
 
 pub(crate) const LOG_FILE: &str = "LOG.txt";
 const LOG_RECORD_BYTES: usize = 320;

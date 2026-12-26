@@ -1,15 +1,15 @@
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-    sync::Arc,
-};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::process::Output;
+use std::sync::Arc;
 
-use optmem::{
-    Config, ConfigKey, OptMem,
-    settings::AppSettings,
-    storage::{MemoryStorage, SqliteStorage},
-};
+use optmem::Config;
+use optmem::ConfigKey;
+use optmem::OptMem;
+use optmem::settings::AppSettings;
+use optmem::storage::MemoryStorage;
+use optmem::storage::SqliteStorage;
 
 fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_memo"));

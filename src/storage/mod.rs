@@ -17,11 +17,18 @@ mod sqlite;
 
 use std::path::Path;
 
-use crate::{Block, ConfigOverrides, Memory, NewMemory, Result, error::io};
-
 pub use memory::MemoryStorage;
+pub use sqlite::DATABASE_FILE;
+pub use sqlite::Migration;
+pub use sqlite::SqliteStorage;
 pub(crate) use sqlite::stored_config_in;
-pub use sqlite::{DATABASE_FILE, Migration, SqliteStorage};
+
+use crate::Block;
+use crate::ConfigOverrides;
+use crate::Memory;
+use crate::NewMemory;
+use crate::Result;
+use crate::error::io;
 
 /// Object-safe storage interface, usable as `Box<dyn Storage>` or `Arc<dyn Storage>`.
 pub trait Storage: Send + Sync {

@@ -1,8 +1,12 @@
 //! Typed arguments and structured result payloads. Transport envelopes are rmcp types.
 
-use optmem::{CompressionRequest, Memory, MemoryView, SummaryStatus};
+use optmem::CompressionRequest;
+use optmem::Memory;
+use optmem::MemoryView;
+use optmem::SummaryStatus;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

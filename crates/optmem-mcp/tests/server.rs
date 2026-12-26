@@ -1,11 +1,20 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+use std::time::Duration;
 
-use optmem::{OptMem, storage::MemoryStorage};
-use optmem_agent::{CallToolRequestParams, MemoryTools, ToolPolicy};
+use optmem::OptMem;
+use optmem::storage::MemoryStorage;
+use optmem_agent::CallToolRequestParams;
+use optmem_agent::MemoryTools;
+use optmem_agent::ToolPolicy;
 use optmem_mcp::OptMemServer;
-use rmcp::{RoleClient, ServiceExt, model::CallToolResult, service::RunningService};
-use serde_json::{Value, json};
-use tokio::{task::JoinHandle, time::timeout};
+use rmcp::RoleClient;
+use rmcp::ServiceExt;
+use rmcp::model::CallToolResult;
+use rmcp::service::RunningService;
+use serde_json::Value;
+use serde_json::json;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 fn request(name: &str, arguments: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name.to_owned())

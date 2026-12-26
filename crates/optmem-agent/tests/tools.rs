@@ -1,19 +1,24 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use chrono::NaiveDate;
-use optmem::{
-    Error, OptMem,
-    storage::{MemoryStorage, SqliteStorage, Storage, StorageTransaction},
-};
-use optmem_agent::{
-    CallToolRequestParams, CallToolResult, MemoryTools, Tool, ToolPolicy,
-    rmcp::model::ErrorCode,
-    types::{NoteOutput, ToolResponse},
-};
-use serde_json::{Value, json};
+use optmem::Error;
+use optmem::OptMem;
+use optmem::storage::MemoryStorage;
+use optmem::storage::SqliteStorage;
+use optmem::storage::Storage;
+use optmem::storage::StorageTransaction;
+use optmem_agent::CallToolRequestParams;
+use optmem_agent::CallToolResult;
+use optmem_agent::MemoryTools;
+use optmem_agent::Tool;
+use optmem_agent::ToolPolicy;
+use optmem_agent::rmcp::model::ErrorCode;
+use optmem_agent::types::NoteOutput;
+use optmem_agent::types::ToolResponse;
+use serde_json::Value;
+use serde_json::json;
 
 fn day() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 10, 7).unwrap()
