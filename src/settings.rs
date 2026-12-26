@@ -17,7 +17,7 @@ use xdg::BaseDirectories;
 use crate::{
     Config, ConfigKey, ConfigOverrides, Error, Result,
     error::io,
-    storage::{holds_memory, stored_config},
+    storage::{holds_memory, stored_config_in},
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -184,10 +184,15 @@ impl AppSettings {
     /// such as those migration carried over, are read only before that point, then
     /// copied to the new user config on init/update.
     pub fn memory_config(&self, dir: &Path) -> Result<Config> {
+        self.memory_config_in(dir, "")
+    }
+
+    /// Like `memory_config`, for a named store inside the database.
+    pub fn memory_config_in(&self, dir: &Path, store: &str) -> Result<Config> {
         if self.exists {
             return self.config();
         }
-        Config::from_overrides(&stored_config(dir)?.unwrap_or_default())
+        Config::from_overrides(&stored_config_in(dir, store)?.unwrap_or_default())
     }
 
     /// Persist the selected identity after explicit initialization, preserving

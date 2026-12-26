@@ -27,6 +27,9 @@ struct Cli {
     /// Override storage_dir from the user config for this command
     #[arg(long, global = true, env = "MEMORY_DIR")]
     memory_dir: Option<PathBuf>,
+    /// Named store inside the memory database; omit for the default store
+    #[arg(long, global = true, env = "OPTMEM_STORE")]
+    store: Option<String>,
     /// Write the markdown memory snapshot here after every update
     #[arg(long, global = true, env = "OPTMEM_INSTRUCTION_PATH")]
     instruction_path: Option<PathBuf>,
@@ -115,6 +118,9 @@ fn shell_quote(path: &Path) -> String {
 }
 
 fn run(cli: Cli, out: &mut String) -> Result<bool> {
+    if let Some(store) = &cli.store {
+        optmem::store::validate(store)?;
+    }
     let settings = AppSettings::load(cli.config_file.clone())?;
     if let Command::Config { changes } = &cli.command {
         let settings = if changes.is_empty() {
@@ -124,7 +130,7 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
         };
         let dir = settings.storage_dir(cli.memory_dir.as_deref())?;
         let config = settings
-            .memory_config(&dir)
+            .memory_config_in(&dir, cli.store.as_deref().unwrap_or(""))
             .map_err(|e| recovery(e, &me(&cli, &settings, &dir, None)))?;
         writeln!(
             out,
@@ -133,6 +139,9 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
             dir.display()
         )
         .unwrap();
+        if let Some(store) = &cli.store {
+            writeln!(out, "store        {store}").unwrap();
+        }
         if let Some(path) = settings.instruction_path(cli.instruction_path.as_deref())? {
             writeln!(out, "instruction  {}", path.display()).unwrap();
         }
@@ -156,17 +165,25 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
     let instruction_path = settings.instruction_path(cli.instruction_path.as_deref())?;
     let me = me(&cli, &settings, &dir, instruction_path.as_deref());
     if matches!(cli.command, Command::Migrate) {
+        if cli.store.is_some() {
+            return Err(Error::Invalid(
+                "migrate converts an old memory into the default store; omit --store.".into(),
+            ));
+        }
         migrate(&dir, &me, out)?;
         return Ok(true);
     }
     let fresh = !dir.is_dir();
-    let storage = if matches!(cli.command, Command::Init) {
-        SqliteStorage::initialize(&dir)
-    } else {
-        SqliteStorage::open(&dir)
+    let storage = match (cli.store.as_deref(), matches!(cli.command, Command::Init)) {
+        (Some(store), true) => SqliteStorage::initialize_store(&dir, store),
+        (Some(store), false) => SqliteStorage::open_store(&dir, store),
+        (None, true) => SqliteStorage::initialize(&dir),
+        (None, false) => SqliteStorage::open(&dir),
     }
     .map_err(|e| recovery(e, &me))?;
-    let config = settings.memory_config(&dir).map_err(|e| recovery(e, &me))?;
+    let config = settings
+        .memory_config_in(&dir, cli.store.as_deref().unwrap_or(""))
+        .map_err(|e| recovery(e, &me))?;
     let settings = if matches!(cli.command, Command::Init) {
         settings.initialize(&dir, &config)?
     } else {
@@ -191,6 +208,9 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
                     plural(memory.len()?, "memory")
                 )
                 .unwrap();
+            }
+            if let Some(store) = &cli.store {
+                writeln!(out, "Store: {store}.").unwrap();
             }
             writeln!(
                 out,
@@ -369,6 +389,9 @@ fn me(cli: &Cli, settings: &AppSettings, dir: &Path, instruction_path: Option<&P
     }
     if cli.memory_dir.is_some() {
         write!(me, " --memory-dir {}", shell_quote(dir)).unwrap();
+    }
+    if let Some(store) = &cli.store {
+        write!(me, " --store {}", shell_quote(Path::new(store))).unwrap();
     }
     if let Some(path) = instruction_path {
         write!(me, " --instruction-path {}", shell_quote(path)).unwrap();

@@ -15,6 +15,7 @@ pub mod instructions;
 mod model;
 pub mod settings;
 pub mod storage;
+pub mod store;
 
 use std::{collections::VecDeque, io::BufRead};
 
@@ -305,6 +306,27 @@ impl<S: Storage> OptMem<S> {
             entries: pages.into_iter().nth(part - 1).expect("validated page"),
             next_compression,
         }))
+    }
+
+    /// Render the bounded memory view as one line per selected note or summary,
+    /// at most `max_lines` lines, without compression prompts or clock text. A
+    /// missing summary appears as an empty summary rather than a prompt. The
+    /// result is byte-identical until a note or summary changes.
+    pub fn view(&self, max_lines: Option<usize>) -> Result<String> {
+        let mut tx = self.storage.transaction()?;
+        let config = self.transaction_config(&mut *tx)?;
+        let count = tx.entry_count()?;
+        let max_lines = max_lines.unwrap_or(config.wake_lines);
+        if count == 0 || max_lines == 0 {
+            return Ok(String::new());
+        }
+        let mut body = String::new();
+        for block in cover(count, max_lines)? {
+            let entry = view(&mut *tx, block)?;
+            body.push_str(&entry.to_string());
+            body.push('\n');
+        }
+        Ok(body)
     }
 
     /// Case-insensitive Rust regex search over full raw lines, including IDs and dates.

@@ -273,6 +273,7 @@ fn forget_is_opt_in_invalidates_summaries_and_preserves_originals() {
     assert_eq!(tools.memory().pending_count(None).unwrap(), 0);
     let authorized = tools.clone().with_policy(ToolPolicy {
         allow_notes: true,
+        allow_submit: true,
         allow_forget: true,
     });
     let definition = authorized.tool_definitions().pop().unwrap();

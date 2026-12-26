@@ -28,6 +28,8 @@ use tokio::{
 };
 
 const TOKEN: &str = "3f9c1a7e5b2d48f0a6c4e8b1d7f2095c";
+const SUMMARIZER_TOKEN: &str = "8b1d4f907c3e4a62b5d8f1c0e2a6b934";
+const ADMIN_TOKEN: &str = "d4e7a2c9f1b84630a5c2e8d7f0b1c396";
 const WAIT: Duration = Duration::from_secs(5);
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}"#;
 
@@ -39,6 +41,7 @@ fn command(root: &Path) -> Command {
         .env("XDG_DATA_HOME", root.join("data"))
         .env_remove("MEMORY_DIR")
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env_remove("OPTMEM_INSTRUCTION_PATH")
         .env_remove("OPTMEM_MCP_TOKEN_FILE")
         .args(["--transport", "http", "--init", "--config"])
@@ -98,7 +101,19 @@ async fn start(root: TempDir, mut command: Command) -> Server {
 
 async fn start_with_token(extra: &[&str]) -> Server {
     let root = tempfile::tempdir().unwrap();
-    let token = token_file(root.path(), &format!("{TOKEN}\n"), 0o600);
+    let token = token_file(root.path(), &format!("agent {TOKEN}\n"), 0o600);
+    let mut command = command(root.path());
+    command
+        .args(["--bind", "127.0.0.1:0", "--token-file"])
+        .arg(token)
+        .args(extra);
+    start(root, command).await
+}
+
+async fn start_with_roles(extra: &[&str]) -> Server {
+    let root = tempfile::tempdir().unwrap();
+    let contents = format!("agent {TOKEN}\nsummarizer {SUMMARIZER_TOKEN}\nadmin {ADMIN_TOKEN}\n");
+    let token = token_file(root.path(), &contents, 0o600);
     let mut command = command(root.path());
     command
         .args(["--bind", "127.0.0.1:0", "--token-file"])
@@ -135,6 +150,93 @@ async fn status(
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
+#[derive(Debug)]
+struct HttpAnswer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl HttpAnswer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|error| panic!("bad JSON body {:?}: {error}", self.body))
+    }
+}
+
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> HttpAnswer {
+    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (name, value) in headers {
+        raw.push_str(&format!("{name}: {value}\r\n"));
+    }
+    raw.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    timeout(WAIT, stream.read_to_end(&mut bytes))
+        .await
+        .expect("response did not finish")
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        })
+        .collect();
+    HttpAnswer {
+        status,
+        headers,
+        body: body.to_string(),
+    }
+}
+
+async fn plain(
+    server: &Server,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> HttpAnswer {
+    let bearer = token.map(|token| format!("Bearer {token}"));
+    let mut headers = Vec::new();
+    if let Some(bearer) = &bearer {
+        headers.push(("Authorization", bearer.as_str()));
+    }
+    if method == "POST" {
+        headers.push(("Content-Type", "application/json"));
+    }
+    let host = server.addr.to_string();
+    request(server.addr, method, path, &host, &headers, body).await
+}
+
 async fn initialize_status(addr: SocketAddr, authorization: Option<&str>) -> u16 {
     status(
         addr,
@@ -148,8 +250,12 @@ async fn initialize_status(addr: SocketAddr, authorization: Option<&str>) -> u16
 }
 
 async fn connect(addr: SocketAddr) -> RunningService<RoleClient, ()> {
-    let config = StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"))
-        .auth_header(TOKEN);
+    connect_to(addr, "/mcp", TOKEN).await
+}
+
+async fn connect_to(addr: SocketAddr, path: &str, token: &str) -> RunningService<RoleClient, ()> {
+    let config = StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}{path}"))
+        .auth_header(token);
     timeout(
         WAIT,
         ().serve(StreamableHttpClientTransport::from_config(config)),
@@ -159,13 +265,21 @@ async fn connect(addr: SocketAddr) -> RunningService<RoleClient, ()> {
     .unwrap()
 }
 
-async fn call(client: &RunningService<RoleClient, ()>, name: &'static str, args: Value) -> Value {
+async fn call_raw(
+    client: &RunningService<RoleClient, ()>,
+    name: &'static str,
+    args: Value,
+) -> rmcp::model::CallToolResult {
     let request =
         CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
-    let result = timeout(WAIT, client.call_tool(request))
+    timeout(WAIT, client.call_tool(request))
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+}
+
+async fn call(client: &RunningService<RoleClient, ()>, name: &'static str, args: Value) -> Value {
+    let result = call_raw(client, name, args).await;
     assert_eq!(result.is_error, Some(false));
     result.structured_content.unwrap()
 }
@@ -261,6 +375,367 @@ async fn note_over_http_refreshes_the_instruction_snapshot() {
 }
 
 #[tokio::test]
+async fn named_stores_are_isolated_over_mcp_and_plain_routes() {
+    let server = start_with_token(&[]).await;
+    let work = connect_to(server.addr, "/mcp/team/work", TOKEN).await;
+    call(&work, "memory_note", json!({"text": "only in team work"})).await;
+    let wake = call(&work, "memory_wake", json!({})).await;
+    assert_eq!(
+        wake["result"]["entries"][0]["memory"]["text"],
+        "only in team work"
+    );
+    work.cancel().await.unwrap();
+
+    let default = connect(server.addr).await;
+    let wake_default = call(&default, "memory_wake", json!({})).await;
+    assert_eq!(wake_default["result"]["entries"], json!([]));
+    default.cancel().await.unwrap();
+
+    let other = connect_to(server.addr, "/mcp/other", TOKEN).await;
+    let wake_other = call(&other, "memory_wake", json!({})).await;
+    assert_eq!(wake_other["result"]["entries"], json!([]));
+    let recall_other = call(&other, "memory_recall", json!({"pattern": "only"})).await;
+    assert_eq!(recall_other["result"]["memories"], json!([]));
+    other.cancel().await.unwrap();
+
+    let recall = plain(&server, "GET", "/recall/team/work?q=ONLY", Some(TOKEN), "").await;
+    assert_eq!(recall.status, 200);
+    let body = recall.json();
+    assert_eq!(body["total_matches"], 1);
+    assert_eq!(body["memories"][0]["text"], "only in team work");
+
+    let uncreated = plain(&server, "GET", "/recall/other?q=only", Some(TOKEN), "").await;
+    assert_eq!(uncreated.status, 200);
+    assert_eq!(
+        uncreated.json(),
+        json!({"memories": [], "total_matches": 0, "truncated": false})
+    );
+
+    let view = plain(&server, "GET", "/view/team/work?lines=10", Some(TOKEN), "").await;
+    assert_eq!(view.status, 200);
+    assert!(view.body.contains("only in team work"));
+    assert!(!view.body.contains("Compress"));
+    let empty_view = plain(&server, "GET", "/view/other", Some(TOKEN), "").await;
+    assert_eq!(empty_view.status, 200);
+    assert_eq!(empty_view.body, "");
+}
+
+#[tokio::test]
+async fn missing_store_reads_empty_and_first_note_creates_it() {
+    let server = start_with_token(&[]).await;
+    let view = plain(&server, "GET", "/view/fresh", Some(TOKEN), "").await;
+    assert_eq!(view.status, 200);
+    assert_eq!(view.body, "");
+    let recall = plain(&server, "GET", "/recall/fresh?q=.", Some(TOKEN), "").await;
+    assert_eq!(recall.status, 200);
+    assert_eq!(
+        recall.json(),
+        json!({"memories": [], "total_matches": 0, "truncated": false})
+    );
+
+    let note = plain(
+        &server,
+        "POST",
+        "/note/fresh",
+        Some(TOKEN),
+        r#"{"text":"  first fact  "}"#,
+    )
+    .await;
+    assert_eq!(note.status, 201);
+    let body = note.json();
+    assert_eq!(body["memory"]["id"], 0);
+    assert_eq!(body["memory"]["text"], "first fact");
+    assert_eq!(body["memory"]["date"].as_str().unwrap().len(), 10);
+    assert_eq!(body["compression_pending"], 0);
+
+    let view = plain(&server, "GET", "/view/fresh?lines=10", Some(TOKEN), "").await;
+    assert_eq!(view.status, 200);
+    assert!(view.body.contains("first fact"));
+    let recall = plain(&server, "GET", "/recall/fresh?q=FIRST", Some(TOKEN), "").await;
+    assert_eq!(recall.json()["total_matches"], 1);
+
+    let wake = connect_to(server.addr, "/mcp/fresh", TOKEN).await;
+    let page = call(&wake, "memory_wake", json!({})).await;
+    assert_eq!(page["result"]["entries"][0]["memory"]["text"], "first fact");
+    wake.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_routes_validate_store_names_and_note_input() {
+    let server = start_with_roles(&[]).await;
+    for path in [
+        "/view/..",
+        "/view/%2e%2e",
+        "/view/a//b",
+        "/view/fresh/",
+        "/view/a/./b",
+        "/view/bad%20name",
+        "/view/%zz",
+        "/recall/..",
+        "/note/..",
+    ] {
+        let answer = plain(&server, "GET", path, Some(TOKEN), "").await;
+        assert_eq!(answer.status, 400, "{path}: {answer:?}");
+        assert!(answer.json()["error"].as_str().is_some(), "{path}");
+    }
+    let valid = plain(&server, "GET", "/view/team/project", Some(TOKEN), "").await;
+    assert_eq!(valid.status, 200);
+
+    let missing = plain(&server, "GET", "/view/team", None, "").await;
+    assert_eq!(missing.status, 401);
+    assert!(missing.json()["error"].as_str().is_some());
+    let wrong = plain(&server, "GET", "/view/team", Some("0000000000000000"), "").await;
+    assert_eq!(wrong.status, 401);
+
+    let denied = plain(
+        &server,
+        "POST",
+        "/note/team",
+        Some(SUMMARIZER_TOKEN),
+        r#"{"text":"summarizers cannot note"}"#,
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+    assert!(denied.json()["error"].as_str().is_some());
+
+    let long = format!(r#"{{"text":"{}"}}"#, "x".repeat(281));
+    for body in [
+        r#"{"text":""}"#,
+        r#"{"text":"   "}"#,
+        r#"{"text":"one\ntwo"}"#,
+        r#"{"text":"one\rtwo"}"#,
+        long.as_str(),
+        r#"{"text":"ok","extra":1}"#,
+        r#"{"missing":"text"}"#,
+        "not json",
+    ] {
+        let answer = plain(&server, "POST", "/note/team", Some(TOKEN), body).await;
+        assert_eq!(answer.status, 400, "{body}: {answer:?}");
+        assert!(answer.json()["error"].as_str().is_some(), "{body}");
+    }
+
+    let admin = plain(
+        &server,
+        "POST",
+        "/note/team",
+        Some(ADMIN_TOKEN),
+        r#"{"text":"admin fact"}"#,
+    )
+    .await;
+    assert_eq!(admin.status, 201);
+    let recall = plain(
+        &server,
+        "GET",
+        "/recall/team?q=.",
+        Some(SUMMARIZER_TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(recall.status, 200);
+    assert_eq!(recall.json()["total_matches"], 1);
+}
+
+#[tokio::test]
+async fn plain_recall_and_view_match_tool_semantics_and_etag() {
+    let server = start_with_token(&[]).await;
+    for text in ["Alpha café", "Beta plan"] {
+        let answer = plain(
+            &server,
+            "POST",
+            "/note/notes",
+            Some(TOKEN),
+            &format!(r#"{{"text":"{text}"}}"#),
+        )
+        .await;
+        assert_eq!(answer.status, 201);
+    }
+    let recall = plain(&server, "GET", "/recall/notes?q=CAF%C3%89", Some(TOKEN), "").await;
+    assert_eq!(recall.status, 200);
+    let body = recall.json();
+    assert_eq!(body["total_matches"], 1);
+    assert_eq!(body["truncated"], false);
+    assert_eq!(body["memories"][0]["id"], 0);
+    assert_eq!(body["memories"][0]["text"], "Alpha café");
+    assert_eq!(body["memories"][0].as_object().unwrap().len(), 3);
+
+    let missing_q = plain(&server, "GET", "/recall/notes", Some(TOKEN), "").await;
+    assert_eq!(missing_q.status, 400);
+    let empty_q = plain(&server, "GET", "/recall/notes?q=", Some(TOKEN), "").await;
+    assert_eq!(empty_q.status, 400);
+    let bad_regex = plain(&server, "GET", "/recall/notes?q=%5B", Some(TOKEN), "").await;
+    assert_eq!(bad_regex.status, 400);
+    assert!(
+        bad_regex.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("bad regex")
+    );
+
+    let view = plain(&server, "GET", "/view/notes?lines=2", Some(TOKEN), "").await;
+    assert_eq!(view.status, 200);
+    assert_eq!(
+        view.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(view.body.lines().count(), 2);
+    assert!(view.body.contains("Alpha café"));
+    assert!(view.body.contains("Beta plan"));
+    assert!(!view.body.contains("Compress"));
+    let etag = view.header("etag").expect("etag").to_owned();
+    assert!(etag.starts_with('"'));
+
+    let auth = format!("Bearer {TOKEN}");
+    let cached = request(
+        server.addr,
+        "GET",
+        "/view/notes?lines=2",
+        &server.addr.to_string(),
+        &[
+            ("Authorization", auth.as_str()),
+            ("If-None-Match", etag.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(cached.status, 304);
+    assert_eq!(cached.body, "");
+
+    let one_line = plain(&server, "GET", "/view/notes?lines=1", Some(TOKEN), "").await;
+    assert_eq!(one_line.status, 200);
+    assert_eq!(one_line.body.lines().count(), 1);
+    assert!(!one_line.body.contains("Compress"));
+
+    let bad_lines = plain(&server, "GET", "/view/notes?lines=abc", Some(TOKEN), "").await;
+    assert_eq!(bad_lines.status, 400);
+
+    let added = plain(
+        &server,
+        "POST",
+        "/note/notes",
+        Some(TOKEN),
+        r#"{"text":"Gamma"}"#,
+    )
+    .await;
+    assert_eq!(added.status, 201);
+    let changed = plain(&server, "GET", "/view/notes?lines=2", Some(TOKEN), "").await;
+    assert_eq!(changed.status, 200);
+    assert_ne!(changed.header("etag"), Some(etag.as_str()));
+    assert_ne!(changed.body, view.body);
+    let stale = request(
+        server.addr,
+        "GET",
+        "/view/notes?lines=2",
+        &server.addr.to_string(),
+        &[
+            ("Authorization", auth.as_str()),
+            ("If-None-Match", etag.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(stale.status, 200);
+    assert_eq!(stale.body, changed.body);
+}
+
+#[tokio::test]
+async fn http_mcp_tools_enforce_token_roles_and_are_not_limited_per_store() {
+    let server = start_with_roles(&[]).await;
+    let agent = connect_to(server.addr, "/mcp/team", TOKEN).await;
+    let names: Vec<String> = agent
+        .list_tools(None)
+        .await
+        .unwrap()
+        .tools
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "memory_note",
+            "memory_recall",
+            "memory_zoom",
+            "memory_wake",
+            "memory_nap"
+        ]
+    );
+    call(&agent, "memory_note", json!({"text": "first fact"})).await;
+    call(&agent, "memory_note", json!({"text": "second fact"})).await;
+    let denied = call_raw(
+        &agent,
+        "memory_nap",
+        json!({"block": "0-1", "text": "agent cannot submit"}),
+    )
+    .await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(
+        denied.structured_content.as_ref().unwrap()["error"]["code"],
+        "permission_denied"
+    );
+    agent.cancel().await.unwrap();
+
+    let summarizer = connect_to(server.addr, "/mcp/team", SUMMARIZER_TOKEN).await;
+    let names: Vec<String> = summarizer
+        .list_tools(None)
+        .await
+        .unwrap()
+        .tools
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["memory_recall", "memory_zoom", "memory_wake", "memory_nap"]
+    );
+    let denied = call_raw(
+        &summarizer,
+        "memory_note",
+        json!({"text": "summarizer cannot note"}),
+    )
+    .await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(
+        denied.structured_content.as_ref().unwrap()["error"]["code"],
+        "permission_denied"
+    );
+    let recall = call(&summarizer, "memory_recall", json!({"pattern": "first"})).await;
+    assert_eq!(recall["result"]["memories"][0]["text"], "first fact");
+    let saved = call(
+        &summarizer,
+        "memory_nap",
+        json!({"block": "0-1", "text": "both facts"}),
+    )
+    .await;
+    assert_eq!(saved["result"]["submission"], "saved");
+    summarizer.cancel().await.unwrap();
+
+    let admin = connect_to(server.addr, "/mcp/team", ADMIN_TOKEN).await;
+    let names: Vec<String> = admin
+        .list_tools(None)
+        .await
+        .unwrap()
+        .tools
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "memory_note",
+            "memory_recall",
+            "memory_zoom",
+            "memory_forget",
+            "memory_wake",
+            "memory_nap"
+        ]
+    );
+    call(&admin, "memory_note", json!({"text": "third fact"})).await;
+    let forget = call(&admin, "memory_forget", json!({"block": "0-1"})).await;
+    assert_eq!(forget["result"]["invalidated_blocks"], json!(["0-1"]));
+    admin.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_listed_host_headers_are_accepted() {
     let server = start_with_token(&["--allowed-host", "memory.example:8787"]).await;
     let bearer = format!("Bearer {TOKEN}");
@@ -302,7 +777,7 @@ async fn non_loopback_with_a_token_file_starts() {
     // This one listens on every interface, so its token is not the one in the source.
     let random = || RandomState::new().build_hasher().finish();
     let secret = format!("{:016x}{:016x}", random(), random());
-    let token = token_file(root.path(), &secret, 0o600);
+    let token = token_file(root.path(), &format!("agent {secret}\n"), 0o600);
     let mut command = command(root.path());
     command
         .args(["--bind", "0.0.0.0:0", "--token-file"])
@@ -339,27 +814,42 @@ async fn blank_token_file_is_refused() {
 
 #[tokio::test]
 async fn short_token_is_refused() {
-    assert_token_file_refused("fifteen-bytes-x\n", 0o600, "shorter than 16 bytes").await;
+    assert_token_file_refused("agent fifteen-bytes-x\n", 0o600, "shorter than 16 bytes").await;
 }
 
 #[tokio::test]
-async fn token_no_header_can_carry_is_refused() {
-    let two_lines = format!("{TOKEN}\n{TOKEN}\n");
-    assert_token_file_refused(&two_lines, 0o600, "printable ASCII").await;
-    assert_token_file_refused("pässwörd-pässwörd", 0o600, "printable ASCII").await;
+async fn token_not_carryable_in_a_header_is_refused() {
+    assert_token_file_refused("agent pässwörd-pässwörd\n", 0o600, "printable ASCII").await;
+}
+
+#[tokio::test]
+async fn single_token_without_a_role_is_refused() {
+    assert_token_file_refused(&format!("{TOKEN}\n"), 0o600, "<role> <token>").await;
+    assert_token_file_refused(&format!("agent {TOKEN} extra\n"), 0o600, "<role> <token>").await;
+}
+
+#[tokio::test]
+async fn unknown_role_is_refused() {
+    assert_token_file_refused(&format!("owner {TOKEN}\n"), 0o600, "unknown role").await;
+}
+
+#[tokio::test]
+async fn duplicate_token_is_refused() {
+    let duplicate = format!("agent {TOKEN}\nadmin {TOKEN}\n");
+    assert_token_file_refused(&duplicate, 0o600, "duplicate token").await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn world_readable_token_file_is_refused() {
-    assert_token_file_refused(TOKEN, 0o644, "open to other users").await;
+    assert_token_file_refused(&format!("agent {TOKEN}\n"), 0o644, "open to other users").await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn group_readable_token_file_is_accepted() {
     let root = tempfile::tempdir().unwrap();
-    let token = token_file(root.path(), TOKEN, 0o640);
+    let token = token_file(root.path(), &format!("agent {TOKEN}\n"), 0o640);
     let mut command = command(root.path());
     command
         .args(["--bind", "127.0.0.1:0", "--token-file"])
@@ -370,7 +860,7 @@ async fn group_readable_token_file_is_accepted() {
 }
 
 #[tokio::test]
-async fn paths_other_than_mcp_are_not_found() {
+async fn named_mcp_paths_are_validated_and_other_paths_are_not_found() {
     let server = start_with_token(&[]).await;
     let host = server.addr.to_string();
     let bearer = format!("Bearer {TOKEN}");
@@ -378,8 +868,15 @@ async fn paths_other_than_mcp_are_not_found() {
     let post = |path| status(server.addr, "POST", path, &host, bearer, INITIALIZE);
     assert_eq!(post("/").await, 404);
     assert_eq!(post("/not-mcp").await, 404);
-    assert_eq!(post("/mcp/").await, 404);
-    assert_eq!(post("/mcp/work").await, 404);
+    assert_eq!(post("/mcp/work").await, 200);
+    assert_eq!(post("/mcp/team/work").await, 200);
+    assert_eq!(post("/mcp/").await, 400);
+    assert_eq!(post("/mcp/work/").await, 400);
+    assert_eq!(post("/mcp/a//b").await, 400);
+    assert_eq!(post("/mcp/..").await, 400);
+    assert_eq!(post("/mcp/%2e%2e").await, 400);
+    assert_eq!(post("/mcp/bad%20name").await, 400);
+    assert_eq!(post("/mcp/.hidden").await, 200);
 }
 
 #[tokio::test]

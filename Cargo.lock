@@ -1087,6 +1087,7 @@ dependencies = [
  "optmem",
  "optmem-agent",
  "rmcp",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

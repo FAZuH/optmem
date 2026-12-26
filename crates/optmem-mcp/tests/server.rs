@@ -187,6 +187,7 @@ async fn explicitly_enabled_forget_is_available_over_mcp() {
         .unwrap();
     let tools = MemoryTools::new(memory.clone()).with_policy(ToolPolicy {
         allow_notes: true,
+        allow_submit: true,
         allow_forget: true,
     });
     let (client, handle) = connect(tools).await;

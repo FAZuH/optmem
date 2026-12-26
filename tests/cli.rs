@@ -12,6 +12,7 @@ fn open(dir: &std::path::Path) -> OptMem<SqliteStorage> {
 fn run(dir: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_memo"))
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", dir.join(".test-config"))
         .env("XDG_DATA_HOME", dir.join(".test-data"))
         .arg("--memory-dir")
@@ -72,6 +73,7 @@ fn missing_default_store_and_memory_dir_environment() {
     let result = Command::new(env!("CARGO_BIN_EXE_memo"))
         .env_remove("MEMORY_DIR")
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
         .env("HOME", home.path())
@@ -83,6 +85,7 @@ fn missing_default_store_and_memory_dir_environment() {
     let result = Command::new(env!("CARGO_BIN_EXE_memo"))
         .env_remove("MEMORY_DIR")
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
         .env("HOME", home.path())
@@ -105,6 +108,7 @@ fn missing_default_store_and_memory_dir_environment() {
     let selected = home.path().join("selected");
     let result = Command::new(env!("CARGO_BIN_EXE_memo"))
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("XDG_DATA_HOME", home.path().join(".local/share"))
         .env("MEMORY_DIR", &selected)
@@ -118,6 +122,7 @@ fn missing_default_store_and_memory_dir_environment() {
 fn spawn(dir: &std::path::Path, args: &[&str]) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_memo"))
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", dir.join(".test-config"))
         .env("XDG_DATA_HOME", dir.join(".test-data"))
         .env("MEMORY_DIR", dir)
@@ -203,6 +208,7 @@ fn printed_command_uses_memo_on_path_and_quotes_the_directory_override() {
                 .unwrap(),
         )
         .env_remove("OPTMEM_CONFIG")
+        .env_remove("OPTMEM_STORE")
         .env("XDG_CONFIG_HOME", dir.join(".test-config"))
         .env("XDG_DATA_HOME", dir.join(".test-data"))
         .env_remove("MEMORY_DIR")
@@ -271,4 +277,50 @@ fn saved_note_is_acknowledged_even_if_next_prompt_is_corrupt() {
     assert!(stdout(&result).contains("Saved as #32."));
     assert!(stderr(&result).contains("forget 0-15"));
     assert_eq!(memory.len().unwrap(), 33);
+}
+
+#[test]
+fn store_selection_by_flag_and_env_isolates_named_stores() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let note = run(&dir, &["--store", "team/work", "note", "only in work"]);
+    assert!(note.status.success(), "{}", stderr(&note));
+    assert!(stdout(&note).contains("Saved as #0"));
+    let default = run(&dir, &["wake"]);
+    assert!(stdout(&default).contains("No memories yet"));
+    assert!(!stdout(&default).contains("only in work"));
+    let work = run(&dir, &["--store", "team/work", "wake"]);
+    assert!(stdout(&work).contains("only in work"));
+    assert!(stdout(&work).ends_with("You are awake.\n"));
+
+    let env = Command::new(env!("CARGO_BIN_EXE_memo"))
+        .env_remove("OPTMEM_CONFIG")
+        .env("OPTMEM_STORE", "env-store")
+        .env("XDG_CONFIG_HOME", dir.join(".test-config"))
+        .env("XDG_DATA_HOME", dir.join(".test-data"))
+        .arg("--memory-dir")
+        .arg(&dir)
+        .args(["note", "from env"])
+        .output()
+        .unwrap();
+    assert!(env.status.success(), "{}", stderr(&env));
+
+    let second = run(&dir, &["--store", "team/work", "note", "second work"]);
+    assert!(stdout(&second).contains("--store team/work nap 0-1"));
+    assert!(!stdout(&run(&dir, &["wake"])).contains("from env"));
+    assert!(stdout(&run(&dir, &["--store", "env-store", "wake"])).contains("from env"));
+
+    let default_memory = open(&dir);
+    assert_eq!(default_memory.len().unwrap(), 0);
+    let work_memory = OptMem::new(SqliteStorage::open_store(&dir, "team/work").unwrap());
+    assert_eq!(work_memory.len().unwrap(), 2);
+    assert_eq!(work_memory.recall("only").unwrap().total_matches, 1);
+    let env_memory = OptMem::new(SqliteStorage::open_store(&dir, "env-store").unwrap());
+    assert_eq!(env_memory.len().unwrap(), 1);
+
+    let bad = run(&dir, &["--store", "../other", "note", "bad"]);
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("Invalid store name"));
 }

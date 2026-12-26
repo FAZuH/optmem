@@ -326,6 +326,25 @@ fn large_compressions_use_two_summaries_small_ones_use_raw() {
 }
 
 #[test]
+fn view_renders_bounded_lines_without_clock_text_or_prompts() {
+    let memory = OptMem::new(MemoryStorage::new());
+    assert_eq!(memory.view(None).unwrap(), "");
+    for i in 0..3 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    let two = memory.view(Some(2)).unwrap();
+    assert_eq!(two.lines().count(), 2);
+    assert!(two.contains("not compressed yet"));
+    assert!(!two.contains("Compress"));
+    assert_eq!(two, memory.view(Some(2)).unwrap());
+    assert_eq!(memory.view(Some(0)).unwrap(), "");
+    memory.submit_summary(block("0-1"), "first pair").unwrap();
+    let changed = memory.view(Some(2)).unwrap();
+    assert!(changed.contains("first pair"));
+    assert_ne!(two, changed);
+}
+
+#[test]
 fn recall_retains_only_newest_bounded_matches() {
     let memory = OptMem::new(MemoryStorage::new());
     for i in 0..5000 {
