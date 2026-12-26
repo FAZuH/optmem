@@ -24,6 +24,8 @@ pub enum Error {
     CorruptSummary { block: Block, reason: String },
     #[error("Memory #{id} is corrupt: {reason}")]
     CorruptLog { id: u64, reason: String },
+    #[error("No memory #{id}: the memory holds {count} memories.")]
+    MissingNote { id: u64, count: u64 },
     #[error("Wrong block: {requested}. Blocks are built in order; the next is {next}. Run nap.")]
     WrongBlock { requested: Block, next: Block },
     #[error(

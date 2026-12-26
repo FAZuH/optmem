@@ -5,8 +5,9 @@
 //! durably by the time it returns; dropping it without `commit` persists none of them.
 //! A transaction in which a write failed must not commit a part of what it wrote.
 //! Implementations must serialize transactions across all handles to the same store.
-//! Raw IDs are contiguous and immutable; each summary level is a dense prefix in block
-//! order. Missing summaries return `None`; corrupt records and I/O failures are errors.
+//! Raw IDs are contiguous and immutable; raw text may be blank after an edit.
+//! Summaries are stored per aligned block and may have gaps, which read as missing.
+//! Missing summaries return `None`; corrupt records and I/O failures are errors.
 //! The engine validates all input before calling write methods. Direct callers of
 //! these low-level methods are responsible for the same date, text and range checks.
 
@@ -33,6 +34,8 @@ pub trait StorageTransaction {
     fn read_entries(&mut self, lo: u64, hi: u64) -> Result<Vec<Memory>>;
     /// Append an already validated batch and assign IDs inside this transaction.
     fn append_entries(&mut self, entries: &[NewMemory]) -> Result<u64>;
+    /// Overwrite the text of an existing note in place, keeping its id and date.
+    fn update_entry_text(&mut self, id: u64, text: &str) -> Result<()>;
     fn summary_count(&mut self, size: u64) -> Result<u64>;
     fn read_summary(&mut self, block: Block) -> Result<Option<String>>;
     /// Append only at the level's next slot; reject attempts to overwrite or skip.
@@ -40,6 +43,8 @@ pub trait StorageTransaction {
     /// Write a summary at `block`, filling its next slot or replacing a corrupt record.
     /// The engine validates that no settled summary is overwritten.
     fn write_summary(&mut self, block: Block, text: &str) -> Result<()>;
+    /// Remove the summary at `block`, if one exists.
+    fn delete_summary(&mut self, block: Block) -> Result<()>;
     /// Remove a suffix of one level, leaving at most `keep` records.
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()>;
     fn read_config(&mut self) -> Result<ConfigOverrides>;

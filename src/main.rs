@@ -49,6 +49,19 @@ enum Command {
     },
     /// Record one UTF-8 line, at most ENTRY_CHARS bytes
     Note { text: String },
+    /// Edit a note's text in place, keeping its id and date
+    Edit {
+        id: u64,
+        /// New text; omit with --blank to clear the note
+        #[arg(required_unless_present = "blank")]
+        text: Option<String>,
+        /// Clear the note's text while keeping its id and date
+        #[arg(long, conflicts_with = "text")]
+        blank: bool,
+        /// Drop every summary block covering this note, at all levels
+        #[arg(long)]
+        drop_summaries: bool,
+    },
     /// Show the next compression, or submit a summary for it
     Nap {
         #[arg(requires = "text")]
@@ -241,6 +254,49 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
                 out.push('\n');
                 prompt(out, &request, &me);
             }
+        }
+        Command::Edit {
+            id,
+            text,
+            blank,
+            drop_summaries,
+        } => {
+            let new_text = if blank {
+                String::new()
+            } else {
+                text.expect("clap requires text or --blank")
+            };
+            let outcome = memory
+                .edit(id, &new_text, drop_summaries)
+                .map_err(|e| recovery(e, &me))?;
+            writeln!(out, "Edited #{}.", outcome.memory.id).unwrap();
+            writeln!(out, "{}", outcome.memory).unwrap();
+            if outcome.summaries.is_empty() {
+                out.push_str("No covering summaries.\n");
+            } else {
+                out.push_str("Covering summaries:\n");
+                for summary in &outcome.summaries {
+                    writeln!(out, "#{} {}", summary.block, summary.text).unwrap();
+                }
+            }
+            if drop_summaries {
+                if outcome.dropped.is_empty() {
+                    out.push_str("No covering summaries were dropped.\n");
+                } else {
+                    let dropped = outcome
+                        .dropped
+                        .iter()
+                        .map(|block| format!("#{block}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    writeln!(
+                        out,
+                        "Dropped: {dropped}. The view falls back to notes until they are re-summarized."
+                    )
+                    .unwrap();
+                }
+            }
+            refresh(&memory)?;
         }
         Command::Nap { block, text } => {
             if let (Some(block), Some(text)) = (block, text) {

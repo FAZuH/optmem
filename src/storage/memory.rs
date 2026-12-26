@@ -16,7 +16,7 @@ pub struct MemoryStorage {
 #[derive(Default)]
 struct State {
     entries: Vec<Memory>,
-    summaries: BTreeMap<u64, Vec<String>>,
+    summaries: BTreeMap<u64, BTreeMap<u64, String>>,
     config: ConfigOverrides,
 }
 
@@ -31,17 +31,18 @@ enum Undo {
     Entries {
         len: usize,
     },
-    Append {
-        size: u64,
-    },
-    Replace {
-        size: u64,
-        index: usize,
+    EntryText {
+        id: u64,
         previous: String,
     },
-    Truncate {
+    SummaryWrite {
         size: u64,
-        removed: Vec<String>,
+        lo: u64,
+        previous: Option<String>,
+    },
+    SummaryTruncate {
+        size: u64,
+        removed: BTreeMap<u64, String>,
     },
     Config(ConfigOverrides),
 }
@@ -56,21 +57,23 @@ impl Drop for Transaction<'_> {
         while let Some(undo) = self.undo.pop() {
             match undo {
                 Undo::Entries { len } => self.state.entries.truncate(len),
-                Undo::Append { size } => {
-                    self.state.summaries.entry(size).or_default().pop();
-                }
-                Undo::Replace {
-                    size,
-                    index,
-                    previous,
-                } => {
-                    if let Some(level) = self.state.summaries.get_mut(&size)
-                        && let Some(slot) = level.get_mut(index)
-                    {
-                        *slot = previous;
+                Undo::EntryText { id, previous } => {
+                    if let Some(entry) = self.state.entries.get_mut(id as usize) {
+                        entry.text = previous;
                     }
                 }
-                Undo::Truncate { size, removed } => {
+                Undo::SummaryWrite { size, lo, previous } => {
+                    let level = self.state.summaries.entry(size).or_default();
+                    match previous {
+                        Some(text) => {
+                            level.insert(lo, text);
+                        }
+                        None => {
+                            level.remove(&lo);
+                        }
+                    }
+                }
+                Undo::SummaryTruncate { size, removed } => {
                     self.state
                         .summaries
                         .entry(size)
@@ -119,13 +122,27 @@ impl StorageTransaction for Transaction<'_> {
             }));
         Ok(base)
     }
+    fn update_entry_text(&mut self, id: u64, text: &str) -> Result<()> {
+        let entry = self
+            .state
+            .entries
+            .get_mut(id as usize)
+            .ok_or_else(|| Error::CorruptLog {
+                id,
+                reason: "missing".into(),
+            })?;
+        let previous = std::mem::replace(&mut entry.text, text.to_owned());
+        self.undo.push(Undo::EntryText { id, previous });
+        Ok(())
+    }
     fn summary_count(&mut self, size: u64) -> Result<u64> {
         check_level(size)?;
         Ok(self
             .state
             .summaries
             .get(&size)
-            .map_or(0, |v| v.len() as u64))
+            .and_then(|level| level.keys().next_back())
+            .map_or(0, |lo| lo / size + 1))
     }
     fn read_summary(&mut self, block: Block) -> Result<Option<String>> {
         block.require_summary()?;
@@ -133,7 +150,7 @@ impl StorageTransaction for Transaction<'_> {
             .state
             .summaries
             .get(&block.size())
-            .and_then(|v| v.get((block.lo() / block.size()) as usize))
+            .and_then(|level| level.get(&block.lo()))
             .cloned();
         match text {
             Some(text) if text.trim().is_empty() => Err(Error::CorruptSummary {
@@ -145,46 +162,63 @@ impl StorageTransaction for Transaction<'_> {
     }
     fn append_summary(&mut self, block: Block, text: &str) -> Result<()> {
         block.require_summary()?;
-        let level = self.state.summaries.entry(block.size()).or_default();
-        if level.len() as u64 != block.lo() / block.size() {
+        if self.summary_count(block.size())? != block.lo() / block.size() {
             return Err(Error::Storage(
                 "summary append is not at the next slot".into(),
             ));
         }
-        level.push(text.to_owned());
-        self.undo.push(Undo::Append { size: block.size() });
+        let size = block.size();
+        let lo = block.lo();
+        let previous = self
+            .state
+            .summaries
+            .entry(size)
+            .or_default()
+            .insert(lo, text.to_owned());
+        self.undo.push(Undo::SummaryWrite { size, lo, previous });
         Ok(())
     }
     fn write_summary(&mut self, block: Block, text: &str) -> Result<()> {
         block.require_summary()?;
         let size = block.size();
-        let index = (block.lo() / size) as usize;
-        let level = self.state.summaries.entry(size).or_default();
-        if index > level.len() {
+        let lo = block.lo();
+        if lo / size > self.summary_count(size)? {
             return Err(Error::Storage(
                 "summary write is not at a contiguous slot".into(),
             ));
         }
-        if index == level.len() {
-            level.push(text.to_owned());
-            self.undo.push(Undo::Append { size });
-        } else {
-            let previous = std::mem::replace(&mut level[index], text.to_owned());
-            self.undo.push(Undo::Replace {
+        let previous = self
+            .state
+            .summaries
+            .entry(size)
+            .or_default()
+            .insert(lo, text.to_owned());
+        self.undo.push(Undo::SummaryWrite { size, lo, previous });
+        Ok(())
+    }
+    fn delete_summary(&mut self, block: Block) -> Result<()> {
+        block.require_summary()?;
+        let size = block.size();
+        let lo = block.lo();
+        if let Some(level) = self.state.summaries.get_mut(&size)
+            && let Some(previous) = level.remove(&lo)
+        {
+            self.undo.push(Undo::SummaryWrite {
                 size,
-                index,
-                previous,
+                lo,
+                previous: Some(previous),
             });
         }
         Ok(())
     }
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()> {
         check_level(size)?;
-        if let Some(level) = self.state.summaries.get_mut(&size)
-            && keep < level.len() as u64
-        {
-            let removed = level.split_off(keep as usize);
-            self.undo.push(Undo::Truncate { size, removed });
+        let from = keep.saturating_mul(size);
+        if let Some(level) = self.state.summaries.get_mut(&size) {
+            let removed = level.split_off(&from);
+            if !removed.is_empty() {
+                self.undo.push(Undo::SummaryTruncate { size, removed });
+            }
         }
         Ok(())
     }

@@ -119,6 +119,67 @@ impl<S: Storage> OptMem<S> {
         Ok(Memory { id, date, text })
     }
 
+    /// Change a note's text in place, keeping its id, date and position. Blank
+    /// text is allowed; covering summaries are reported before the edit and are
+    /// removed only when `drop_summaries` is set, in the same transaction.
+    pub fn edit(&self, id: u64, text: &str, drop_summaries: bool) -> Result<EditOutcome> {
+        let mut tx = self.storage.transaction()?;
+        let config = self.transaction_config(&mut *tx)?;
+        let count = tx.entry_count()?;
+        if id >= count {
+            return Err(Error::MissingNote { id, count });
+        }
+        let text = check_editable_text(text, config.entry_chars)?;
+        let entry = tx.read_entries(id, id + 1)?.remove(0);
+        let mut summaries = Vec::new();
+        let mut dropped = Vec::new();
+        let mut size = 2;
+        while size <= count {
+            let lo = id / size * size;
+            let Some(block) = (lo + size <= count)
+                .then(|| Block::new(lo, lo + size))
+                .transpose()?
+            else {
+                break;
+            };
+            match tx.read_summary(block) {
+                Ok(Some(text)) => {
+                    summaries.push(CoveringSummary { block, text });
+                    if drop_summaries {
+                        dropped.push(block);
+                    }
+                }
+                Ok(None) => {}
+                Err(Error::CorruptSummary { .. }) => {
+                    if drop_summaries {
+                        dropped.push(block);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            let Some(next) = size.checked_mul(2) else {
+                break;
+            };
+            size = next;
+        }
+        tx.update_entry_text(id, &text)?;
+        if drop_summaries {
+            for &block in &dropped {
+                tx.delete_summary(block)?;
+            }
+        }
+        tx.commit()?;
+        Ok(EditOutcome {
+            memory: Memory {
+                id: entry.id,
+                date: entry.date,
+                text,
+            },
+            summaries,
+            dropped,
+        })
+    }
+
     /// Import `YYYY-MM-DD <text>` lines. Validate the entire input before writing;
     /// dates must be nondecreasing, including against the current last entry.
     pub fn import<R: BufRead>(&self, source: R) -> Result<ImportResult> {
@@ -205,7 +266,8 @@ impl<S: Storage> OptMem<S> {
         let Some(sources) = sources_for_block(&mut *tx, block, count)? else {
             return Ok(None);
         };
-        Ok(Some(version_for(block, &sources)))
+        let notes = tx.read_entries(block.lo(), block.hi())?;
+        Ok(Some(version_for(block, &sources, &notes)))
     }
 
     /// A block may only be submitted when it is the next due job and its version
@@ -398,6 +460,14 @@ impl<S: Storage> OptMem<S> {
     }
 }
 
+fn check_editable_text(text: &str, max_bytes: usize) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    check_line(text, max_bytes).map(str::to_owned)
+}
+
 fn check_text(text: &str, max_bytes: usize) -> Result<String> {
     let text = text.trim();
     if text.is_empty() {
@@ -405,6 +475,10 @@ fn check_text(text: &str, max_bytes: usize) -> Result<String> {
             "Empty. A memory is one line of text.".into(),
         ));
     }
+    check_line(text, max_bytes).map(str::to_owned)
+}
+
+fn check_line(text: &str, max_bytes: usize) -> Result<&str> {
     if text.contains(['\n', '\r']) {
         return Err(Error::Invalid(
             "A memory is one line: merge multiple lines, or note them separately.".into(),
@@ -416,7 +490,7 @@ fn check_text(text: &str, max_bytes: usize) -> Result<String> {
             text.len()
         )));
     }
-    Ok(text.into())
+    Ok(text)
 }
 
 fn validate_date(date: NaiveDate) -> Result<()> {
@@ -554,10 +628,11 @@ fn scan_due(
             if read_valid_summary(tx, block)?.is_none()
                 && let Some(sources) = sources_for_block(tx, block, count)?
             {
+                let notes = tx.read_entries(block.lo(), block.hi())?;
                 let job = DueJob {
                     block,
                     max_bytes: config.entry_chars,
-                    version: version_for(block, &sources),
+                    version: version_for(block, &sources, &notes),
                     sources,
                 };
                 jobs.push(job);
@@ -575,7 +650,7 @@ fn scan_due(
     Ok(jobs)
 }
 
-fn version_for(block: Block, sources: &[MemoryView]) -> String {
+fn version_for(block: Block, sources: &[MemoryView], notes: &[Memory]) -> String {
     let mut hash = FNV_OFFSET;
     feed(&mut hash, block.to_string().as_bytes());
     for source in sources {
@@ -592,6 +667,13 @@ fn version_for(block: Block, sources: &[MemoryView]) -> String {
                 feed(&mut hash, text.as_deref().unwrap_or("").as_bytes());
             }
         }
+    }
+    feed(&mut hash, b"notes");
+    for memory in notes {
+        feed(&mut hash, b"note");
+        feed(&mut hash, &memory.id.to_le_bytes());
+        feed(&mut hash, memory.date.to_string().as_bytes());
+        feed(&mut hash, memory.text.as_bytes());
     }
     format!("{hash:016x}")
 }

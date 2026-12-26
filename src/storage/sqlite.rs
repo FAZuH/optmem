@@ -632,9 +632,6 @@ impl StorageTransaction for Transaction<'_> {
             let date: String = row.get(1).map_err(|e| bad(e.to_string()))?;
             let date = parse_date(&date).map_err(|e| bad(e.to_string()))?;
             let text: String = row.get(2).map_err(|e| bad(e.to_string()))?;
-            if text.is_empty() {
-                return Err(bad("missing text".into()));
-            }
             out.push(Memory { id, date, text });
             id += 1;
         }
@@ -654,6 +651,24 @@ impl StorageTransaction for Transaction<'_> {
             Ok(())
         })?;
         Ok(base)
+    }
+
+    fn update_entry_text(&mut self, id: u64, text: &str) -> Result<()> {
+        let store = self.store;
+        let changed = self.write(|connection| {
+            connection.execute(
+                "UPDATE notes SET text = ?1 WHERE store = ?2 AND id = ?3",
+                params![text, store, signed(id)?],
+            )
+        })?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(Error::CorruptLog {
+                id,
+                reason: "missing".into(),
+            })
+        }
     }
 
     fn summary_count(&mut self, size: u64) -> Result<u64> {
@@ -725,6 +740,18 @@ impl StorageTransaction for Transaction<'_> {
                 )
                 .map(drop)
         })
+    }
+
+    fn delete_summary(&mut self, block: Block) -> Result<()> {
+        block.require_summary()?;
+        let store = self.store;
+        self.write(|connection| {
+            connection.execute(
+                "DELETE FROM summaries WHERE store = ?1 AND size = ?2 AND lo = ?3",
+                params![store, signed(block.size())?, signed(block.lo())?],
+            )
+        })?;
+        Ok(())
     }
 
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()> {
