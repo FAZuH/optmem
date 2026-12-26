@@ -25,6 +25,7 @@ jobs:
     with:
       bump: ${{ inputs.bump }}
       binary-name: memo
+      artifact-pattern: '*-linux-x64'
       platforms: linux
       build-binaries: true
       publish-crates: false
