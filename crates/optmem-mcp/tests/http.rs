@@ -1,4 +1,5 @@
 use std::{
+    hash::{BuildHasher, Hasher, RandomState},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -294,7 +295,10 @@ async fn loopback_without_a_token_file_serves_openly() {
 #[tokio::test]
 async fn non_loopback_with_a_token_file_starts() {
     let root = tempfile::tempdir().unwrap();
-    let token = token_file(root.path(), TOKEN, 0o600);
+    // This one listens on every interface, so its token is not the one in the source.
+    let random = || RandomState::new().build_hasher().finish();
+    let secret = format!("{:016x}{:016x}", random(), random());
+    let token = token_file(root.path(), &secret, 0o600);
     let mut command = command(root.path());
     command
         .args(["--bind", "0.0.0.0:0", "--token-file"])
@@ -334,6 +338,13 @@ async fn short_token_is_refused() {
     assert_token_file_refused("fifteen-bytes-x\n", 0o600, "shorter than 16 bytes").await;
 }
 
+#[tokio::test]
+async fn token_no_header_can_carry_is_refused() {
+    let two_lines = format!("{TOKEN}\n{TOKEN}\n");
+    assert_token_file_refused(&two_lines, 0o600, "printable ASCII").await;
+    assert_token_file_refused("pässwörd-pässwörd", 0o600, "printable ASCII").await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn world_readable_token_file_is_refused() {
@@ -354,22 +365,47 @@ async fn group_readable_token_file_is_accepted() {
     assert_eq!(initialize_status(server.addr, Some(&bearer)).await, 200);
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn interrupt_exits_while_a_client_is_connected() {
+async fn paths_other_than_mcp_are_not_found() {
+    let server = start_with_token(&[]).await;
+    let host = server.addr.to_string();
+    let bearer = format!("Bearer {TOKEN}");
+    let bearer = Some(bearer.as_str());
+    let post = |path| status(server.addr, "POST", path, &host, bearer, INITIALIZE);
+    assert_eq!(post("/").await, 404);
+    assert_eq!(post("/not-mcp").await, 404);
+    assert_eq!(post("/mcp/").await, 404);
+    assert_eq!(post("/mcp/work").await, 404);
+}
+
+#[tokio::test]
+async fn healthz_answers_only_get_and_head_whatever_the_host() {
+    let server = start_with_token(&[]).await;
+    let request = |method| status(server.addr, method, "/healthz", "other.example", None, "");
+    assert_eq!(request("GET").await, 200);
+    assert_eq!(request("HEAD").await, 200);
+    assert_eq!(request("POST").await, 405);
+}
+
+#[cfg(unix)]
+async fn signal(server: &Server, signal: &str) {
+    let pid = server.child.id().unwrap().to_string();
+    let sent = Command::new("/bin/kill")
+        .args([signal, &pid])
+        .status()
+        .await
+        .unwrap();
+    assert!(sent.success());
+}
+
+#[cfg(unix)]
+async fn assert_signal_stops_a_connected_server(name: &str) {
     let mut server = start_with_token(&[]).await;
     let client = connect(server.addr).await;
     call(&client, "memory_wake", json!({})).await;
-    let pid = server.child.id().unwrap().to_string();
-    assert!(
-        Command::new("/bin/kill")
-            .args(["-INT", &pid])
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
-    let status = timeout(WAIT, server.child.wait())
+    signal(&server, name).await;
+    // Shorter than the shutdown grace period: client streams must end at once.
+    let status = timeout(Duration::from_secs(3), server.child.wait())
         .await
         .expect("open client streams blocked shutdown")
         .unwrap();
@@ -382,7 +418,42 @@ async fn interrupt_exits_while_a_client_is_connected() {
         .read_to_string(&mut stdout)
         .await
         .unwrap();
-    assert!(status.success());
+    assert!(status.success(), "{status}");
     assert!(stdout.is_empty());
     drop(client);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupt_exits_while_a_client_is_connected() {
+    assert_signal_stops_a_connected_server("-INT").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminate_exits_while_a_client_is_connected() {
+    assert_signal_stops_a_connected_server("-TERM").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupt_exits_despite_a_half_sent_request() {
+    let mut server = start_with_token(&[]).await;
+    let mut stalled = TcpStream::connect(server.addr).await.unwrap();
+    stalled
+        .write_all(b"POST /mcp HTTP/1.1\r\nHo")
+        .await
+        .unwrap();
+    // Connections are accepted in order, so the stalled one is in by the time this answers.
+    let host = server.addr.to_string();
+    assert_eq!(
+        status(server.addr, "GET", "/healthz", &host, None, "").await,
+        200
+    );
+    signal(&server, "-INT").await;
+    let status = timeout(Duration::from_secs(10), server.child.wait())
+        .await
+        .expect("a half-sent request blocked shutdown")
+        .unwrap();
+    assert!(status.success(), "{status}");
 }

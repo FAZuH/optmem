@@ -387,8 +387,11 @@ optmem-mcp --transport http --bind "$(tailscale ip -4):8787" \
   reverse proxy use. The bind address, `localhost` and `127.0.0.1`, each with the
   bound port, are accepted already.
 - `--token-file` (or `OPTMEM_MCP_TOKEN_FILE`) requires
-  `Authorization: Bearer <token>` on every request except `GET /healthz`.
+  `Authorization: Bearer <token>` on every request except those to `/healthz`.
   Surrounding whitespace in the file is ignored.
+
+MCP is served on `/mcp` only; other paths answer `404`. `/healthz` needs no token
+and no particular `Host`: `GET` and `HEAD` answer `200`, other methods `405`.
 
 The server refuses to start, before `--init` touches the store or config, when:
 
@@ -397,17 +400,23 @@ The server refuses to start, before `--init` touches the store or config, when:
 - The token file cannot be read.
 - The token file is empty or holds only whitespace.
 - The token is shorter than 16 bytes.
+- The token is not a single line of printable ASCII.
 - On Unix, the token file grants any permission to other users
   (`mode & 0o007 != 0`, for example `0644`). Group access is allowed (`0640`).
   Permissions are not checked on other systems.
 
-A request without the right token gets `401`; one with an unlisted `Host` gets
-`403`. On a loopback address without `--token-file`, every local user and process
+Outside `/healthz`, a request without the right token gets `401`, and a `/mcp`
+request with an unlisted `Host` gets `403`. On a loopback address without `--token-file`, every local user and process
 that can reach the port has full access. A reverse proxy on the same host counts
 as local, so keep `--token-file` when a proxy exposes the server.
 
-Sessions are in-memory. A restart drops them and the client initializes again;
-the memory on disk is unaffected.
+Sessions are in-memory. One expires after 5 minutes without a message, even if
+the client keeps a stream open, and a restart drops them all. The next request
+with an old session ID gets `404`, and the client has to initialize again. The
+memory on disk is unaffected.
+
+Ctrl-C or, on Unix, SIGTERM stops the server. Client streams end at once, and
+requests still unfinished after 5 seconds are dropped.
 
 Client configuration (the surrounding format is client-specific):
 
@@ -441,8 +450,8 @@ byte limits shared by both binaries, atomic edits, and legacy identity adoption.
 MCP tests use a real rmcp client over duplex streams and launch the actual stdio
 binary to verify initialization, shared handlers, restart persistence, permissions,
 protocol errors, and shutdown on client disconnect. HTTP tests launch the binary on
-loopback and check bearer and `Host` rejection, startup refusals, notes through a
-real client, and shutdown while a client is connected.
+loopback and check bearer, `Host` and path rejection, startup refusals, notes
+through a real client, and shutdown while clients are connected.
 Optional differential tests check the original implementation's cover math and
 read/write interoperability:
 

@@ -167,6 +167,17 @@ async fn cli_read_only_and_forget_flags_apply_to_the_real_catalog() {
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupt_exits_even_when_the_client_keeps_stdin_open() {
+    assert_signal_exits_with_stdin_open("-INT").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminate_exits_even_when_the_client_keeps_stdin_open() {
+    assert_signal_exits_with_stdin_open("-TERM").await;
+}
+
+#[cfg(unix)]
+async fn assert_signal_exits_with_stdin_open(signal: &str) {
     let temp = tempfile::tempdir().unwrap();
     let (client, mut child) =
         connect(&["--memory-dir", temp.path().to_str().unwrap(), "--init"]).await;
@@ -174,7 +185,7 @@ async fn interrupt_exits_even_when_the_client_keeps_stdin_open() {
     let pid = child.id().unwrap().to_string();
     assert!(
         Command::new("/bin/kill")
-            .args(["-INT", &pid])
+            .args([signal, &pid])
             .status()
             .await
             .unwrap()

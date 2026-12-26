@@ -1,5 +1,6 @@
 use std::{
     fs::File,
+    future::IntoFuture,
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -30,6 +31,9 @@ use rmcp::{
     },
 };
 use tokio::net::TcpListener;
+
+/// How long HTTP shutdown waits for open requests before dropping them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Transport {
@@ -149,12 +153,27 @@ async fn serve_stdio(tools: MemoryTools<FileStorage>) -> Result<(), Box<dyn std:
     let cancellation = service.cancellation_token();
     tokio::select! {
         result = service.waiting() => { result?; },
-        result = tokio::signal::ctrl_c() => {
+        result = shutdown_signal() => {
             result?;
             cancellation.cancel();
         },
     }
     Ok(())
+}
+
+/// Resolves on Ctrl-C and, on Unix, on SIGTERM.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 async fn serve_http(
@@ -175,18 +194,17 @@ async fn serve_http(
     let config = StreamableHttpServerConfig::default().with_allowed_hosts(hosts);
     // Open client streams never finish by themselves, so shutdown has to end them.
     let shutdown = config.cancellation_token.clone();
+    let stopping = shutdown.clone();
     let service = StreamableHttpService::new(
         move || Ok(OptMemServer::new(tools.clone())),
         Arc::new(LocalSessionManager::default()),
         config,
     );
     let auth_required = token.is_some();
-    let auth = AuthState { token };
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .fallback_service(service)
-        .layer(middleware::from_fn_with_state(auth.clone(), require_bearer))
-        .with_state(auth);
+        .route_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(token, require_bearer));
 
     eprintln!(
         "optmem-mcp: serving http://{}/mcp (bearer token {})",
@@ -197,12 +215,18 @@ async fn serve_http(
             "not configured"
         }
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            shutdown.cancel();
-        })
-        .await?;
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = shutdown_signal().await;
+        shutdown.cancel();
+    });
+    // Graceful shutdown waits for every open request, and a client can leave one unfinished.
+    tokio::select! {
+        result = server.into_future() => result?,
+        () = async {
+            stopping.cancelled().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => {}
+    }
     Ok(())
 }
 
@@ -249,19 +273,29 @@ fn load_token(path: &Path) -> Result<Arc<str>, Box<dyn std::error::Error>> {
         )
         .into());
     }
+    // Anything else cannot arrive in an HTTP header, so no request would ever match.
+    if !token
+        .bytes()
+        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+    {
+        return Err(format!(
+            "token file {} must hold one line of printable ASCII",
+            path.display()
+        )
+        .into());
+    }
     Ok(Arc::from(token))
 }
 
-#[derive(Clone)]
-struct AuthState {
-    token: Option<Arc<str>>,
-}
-
-async fn require_bearer(State(state): State<AuthState>, request: Request, next: Next) -> Response {
+async fn require_bearer(
+    State(token): State<Option<Arc<str>>>,
+    request: Request,
+    next: Next,
+) -> Response {
     if request.uri().path() == "/healthz" {
         return next.run(request).await;
     }
-    if let Some(expected) = &state.token {
+    if let Some(expected) = &token {
         let presented = request
             .headers()
             .get(header::AUTHORIZATION)
