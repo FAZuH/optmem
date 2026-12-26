@@ -3,7 +3,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use optmem::{OptMem, storage::SqliteStorage};
+use optmem::{ConfigKey, OptMem, storage::SqliteStorage};
 
 fn open(dir: &std::path::Path) -> OptMem<SqliteStorage> {
     OptMem::new(SqliteStorage::open(dir).unwrap())
@@ -323,4 +323,39 @@ fn store_selection_by_flag_and_env_isolates_named_stores() {
     let bad = run(&dir, &["--store", "../other", "note", "bad"]);
     assert!(!bad.status.success());
     assert!(stderr(&bad).contains("Invalid store name"));
+}
+
+#[test]
+fn named_store_stored_config_applies_without_user_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    let default = OptMem::new(SqliteStorage::initialize(&dir).unwrap());
+    default
+        .configure(&[(ConfigKey::EntryChars, Some(20))])
+        .unwrap();
+    let work = OptMem::new(SqliteStorage::initialize_store(&dir, "work").unwrap());
+    work.configure(&[(ConfigKey::EntryChars, Some(5))]).unwrap();
+
+    let too_long = run(&dir, &["--store", "work", "note", "123456"]);
+    assert!(!too_long.status.success());
+    assert!(
+        stderr(&too_long).contains("limit 5"),
+        "{}",
+        stderr(&too_long)
+    );
+    let named = run(&dir, &["--store", "work", "note", "12345"]);
+    assert!(named.status.success(), "{}", stderr(&named));
+    assert!(stdout(&named).contains("Saved as #0"));
+
+    let default_note = run(&dir, &["note", "1234567890"]);
+    assert!(default_note.status.success(), "{}", stderr(&default_note));
+    let long = "x".repeat(21);
+    let default_too_long = run(&dir, &["note", long.as_str()]);
+    assert!(!default_too_long.status.success());
+    assert!(
+        stderr(&default_too_long).contains("limit 20"),
+        "{}",
+        stderr(&default_too_long)
+    );
+    assert!(!dir.join(".test-config/optmem/config.toml").exists());
 }

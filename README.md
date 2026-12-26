@@ -468,18 +468,24 @@ Plain HTTP routes use the same bearer tokens and store names:
   at most `entry_chars` bytes. Success is `201` with
   `{"memory":{"id":12,"date":"YYYY-MM-DD","text":"..."},"compression_pending":<n or null>}`.
 - `GET /recall/<name>?q=<regex>` (any role) searches raw lines with a
-  case-insensitive Rust regex. Missing or empty `q` is `400`; an invalid regex is
+  case-insensitive Rust regex. Query values are percent-decoded, but `+` stays
+  literal rather than becoming a space, so `?q=a+` is a regex quantifier; use
+  `%2B` for a literal plus. Missing or empty `q` is `400`; an invalid regex is
   `400` with the parse error. Success is
   `{"memories":[{"id":12,"date":"YYYY-MM-DD","text":"..."}],"total_matches":<n>,"truncated":<bool>}`,
   using the recall tool's truncation rule.
 - `GET /view/<name>?lines=<n>` (any role) returns `text/plain; charset=utf-8` with
   at most `n` lines of the memory view (default `wake_lines`), never compression
-  prompts or clock text. A missing store answers `200` with an empty body/list.
-  The body is byte-identical until a note or summary changes; `ETag` hashes the
-  body and a matching `If-None-Match` returns `304`.
+  prompts or clock text. Small values are cut at a line boundary instead of
+  failing; `lines=0` is empty. A missing store answers `200` with an empty
+  body/list. The body is byte-identical until a note or summary changes; `ETag`
+  hashes the body and a matching `If-None-Match` returns `304`.
 
 Plain-route errors are JSON `{"error": "<message>"}` with `400` bad input or store
-name, `401` missing or bad bearer token, and `403` insufficient role.
+name, `401` missing or bad bearer token, and `403` insufficient role or unlisted
+`Host`. Plain routes always require a valid bearer token, even on loopback without
+a `--token-file`; without one they answer `401`. They also accept only the same
+`Host` values as `/mcp` (`403` otherwise).
 
 The server refuses to start, before `--init` touches the store or config, when:
 
@@ -492,16 +498,17 @@ The server refuses to start, before `--init` touches the store or config, when:
 - A role is not `agent`, `summarizer` or `admin`.
 - Any token is shorter than 16 bytes or contains non-printable or non-ASCII bytes.
 - A token appears more than once in the file.
-- On Unix, the token file grants any permission to other users
-  (`mode & 0o007 != 0`, for example `0644`). Group access is allowed (`0640`).
-  Permissions are not checked on other systems.
+- On Unix, the token file refuses others access: any permission for other users
+  (`mode & 0o007 != 0`, for example `0644`) stops startup. Group access is
+  allowed (`0640`). Permissions are not checked on other systems.
 
 `/healthz` needs no token and no particular `Host`: `GET` and `HEAD` answer `200`,
 other methods `405`. Outside `/healthz`, a request without the right token gets
-`401`, and an MCP request with an unlisted `Host` gets `403`. On a loopback address
-without `--token-file`, every local user and process that can reach the port has
-full access. A reverse proxy on the same host counts as local, so keep
-`--token-file` when a proxy exposes the server.
+`401`, and an MCP or plain-route request with an unlisted `Host` gets `403`. On a
+loopback address without `--token-file`, `/mcp` is open to every local user and
+process that can reach the port, while `/note`, `/recall` and `/view` still
+require a bearer token (`401`). A reverse proxy on the same host counts as local,
+so keep `--token-file` when a proxy exposes the server.
 
 Sessions are in-memory. One expires after 5 minutes without a message, even if
 the client keeps a stream open, and a restart drops them all. The next request

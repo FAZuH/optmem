@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     fs::File,
     future::IntoFuture,
     io::Read,
@@ -21,9 +21,7 @@ use axum::{
 };
 use chrono::Local;
 use clap::{Parser, ValueEnum};
-use optmem::{
-    Config, Error, Memory, OptMem, instructions, settings::AppSettings, storage::SqliteStorage,
-};
+use optmem::{Error, Memory, OptMem, instructions, settings::AppSettings, storage::SqliteStorage};
 use optmem_agent::{MemoryTools, ToolPolicy, tool_definitions};
 use optmem_mcp::INSTRUCTIONS;
 use rmcp::{
@@ -47,6 +45,9 @@ use tokio::net::TcpListener;
 /// How long HTTP shutdown waits for open requests before dropping them.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const BODY_LIMIT: usize = 64 * 1024;
+/// Most open per-store connections kept at once; least recently used ones are
+/// evicted on demand.
+const MAX_STORE_CONNECTIONS: usize = 16;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Transport {
@@ -159,9 +160,11 @@ fn open_memory(cli: &Cli) -> Result<MemoryTools<SqliteStorage>, Box<dyn std::err
         (None, false) => SqliteStorage::open(&path).map_err(|error| missing_store(error, &path))?,
     };
     let config = settings.memory_config_in(&path, cli.store.as_deref().unwrap_or(""))?;
-    if cli.init {
-        settings.initialize(&path, &config)?;
-    }
+    let settings = if cli.init {
+        settings.initialize(&path, &config)?
+    } else {
+        settings
+    };
     let memory = Arc::new(OptMem::with_config(storage, config)?);
     let instruction_path = settings.instruction_path(cli.instruction_path.as_deref())?;
     let policy = if cli.read_only {
@@ -190,16 +193,18 @@ fn open_http(
     } else {
         SqliteStorage::open(&path).map_err(|error| missing_store(error, &path))?
     };
-    let config = settings.memory_config(&path)?;
-    if cli.init {
-        settings.initialize(&path, &config)?;
-    }
+    let config = settings.memory_config_in(&path, "")?;
+    let settings = if cli.init {
+        settings.initialize(&path, &config)?
+    } else {
+        settings
+    };
     let instruction_path = settings.instruction_path(cli.instruction_path.as_deref())?;
-    let default_memory = Arc::new(OptMem::with_config(storage, config.clone())?);
-    let memories = Mutex::new(HashMap::from([(String::new(), default_memory)]));
+    let default_memory = Arc::new(OptMem::with_config(storage, config)?);
+    let memories = Mutex::new(VecDeque::from([(String::new(), default_memory)]));
     let stores = Arc::new(StoreSet {
         path,
-        config,
+        settings,
         instruction_path,
         memories,
     });
@@ -210,6 +215,7 @@ fn open_http(
             allow_forget: cli.allow_forget,
         },
         tokens,
+        allowed_hosts: Arc::new(Vec::new()),
     })
 }
 
@@ -218,6 +224,7 @@ struct HttpContext {
     stores: Arc<StoreSet>,
     flags: ServerFlags,
     tokens: Option<Arc<TokenTable>>,
+    allowed_hosts: Arc<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -228,30 +235,41 @@ struct ServerFlags {
 
 struct StoreSet {
     path: PathBuf,
-    config: Config,
+    settings: AppSettings,
     instruction_path: Option<PathBuf>,
-    memories: Mutex<HashMap<String, Arc<OptMem<SqliteStorage>>>>,
+    memories: Mutex<VecDeque<(String, Arc<OptMem<SqliteStorage>>)>>,
 }
 
 impl StoreSet {
     fn memory(&self, store: &str) -> Result<Arc<OptMem<SqliteStorage>>, Error> {
-        if let Some(memory) = self
-            .memories
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(store)
-            .cloned()
         {
-            return Ok(memory);
+            let mut memories = self.memories.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(index) = memories.iter().position(|(name, _)| name == store) {
+                let entry = memories.remove(index).expect("position found an entry");
+                let memory = entry.1.clone();
+                memories.push_back(entry);
+                return Ok(memory);
+            }
         }
+        let config = self.settings.memory_config_in(&self.path, store)?;
         let storage = if store.is_empty() {
             SqliteStorage::open(&self.path)?
         } else {
             SqliteStorage::open_store(&self.path, store)?
         };
-        let memory = Arc::new(OptMem::with_config(storage, self.config.clone())?);
+        let memory = Arc::new(OptMem::with_config(storage, config)?);
         let mut memories = self.memories.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(memories.entry(store.to_owned()).or_insert(memory).clone())
+        if let Some(index) = memories.iter().position(|(name, _)| name == store) {
+            let entry = memories.remove(index).expect("position found an entry");
+            let existing = entry.1.clone();
+            memories.push_back(entry);
+            return Ok(existing);
+        }
+        while memories.len() >= MAX_STORE_CONNECTIONS {
+            memories.pop_front();
+        }
+        memories.push_back((store.to_owned(), memory.clone()));
+        Ok(memory)
     }
 
     fn refresh(&self, memory: &OptMem<SqliteStorage>) {
@@ -408,7 +426,7 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-async fn serve_http(cli: Cli, context: HttpContext) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve_http(cli: Cli, mut context: HttpContext) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(cli.bind).await?;
     // --bind may ask for port 0; accept Host headers for the port actually bound.
     let address = listener.local_addr()?;
@@ -419,6 +437,7 @@ async fn serve_http(cli: Cli, context: HttpContext) -> Result<(), Box<dyn std::e
         format!("127.0.0.1:{port}"),
     ];
     hosts.extend(cli.allowed_hosts.iter().cloned());
+    context.allowed_hosts = Arc::new(hosts.clone());
     let config = StreamableHttpServerConfig::default().with_allowed_hosts(hosts);
     // Open client streams never finish by themselves, so shutdown has to end them.
     let shutdown = config.cancellation_token.clone();
@@ -438,7 +457,11 @@ async fn serve_http(cli: Cli, context: HttpContext) -> Result<(), Box<dyn std::e
         .route("/note/{*store}", post(note_route))
         .route("/recall/{*store}", get(recall_route))
         .route("/view/{*store}", get(view_route))
-        .layer(middleware::from_fn_with_state(context.clone(), bind_store));
+        .layer(middleware::from_fn_with_state(context.clone(), bind_store))
+        .layer(middleware::from_fn_with_state(
+            context.clone(),
+            require_plain_host,
+        ));
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(mcp)
@@ -578,10 +601,14 @@ async fn authorize(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if request.uri().path() == "/healthz" {
+    let path = request.uri().path();
+    if path == "/healthz" {
         return next.run(request).await;
     }
     let access = match &context.tokens {
+        None if is_plain_path(path) => {
+            return json_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
+        }
         None => Access::Open,
         Some(tokens) => {
             let presented = request
@@ -599,6 +626,36 @@ async fn authorize(
     };
     request.extensions_mut().insert(access);
     next.run(request).await
+}
+
+async fn require_plain_host(
+    State(context): State<HttpContext>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    let allowed = host.is_some_and(|host| {
+        context
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    });
+    if !allowed {
+        return json_error(StatusCode::FORBIDDEN, "unlisted Host header");
+    }
+    next.run(request).await
+}
+
+fn is_plain_path(path: &str) -> bool {
+    ["/note", "/recall", "/view"].iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 async fn bind_store(_state: State<HttpContext>, mut request: Request, next: Next) -> Response {
@@ -629,12 +686,12 @@ fn store_from_path(path: &str) -> Result<Option<String>, String> {
     let Some(rest) = rest else {
         return Ok(None);
     };
-    let decoded = percent_decode(rest, false)?;
+    let decoded = percent_decode(rest)?;
     optmem::store::validate(&decoded).map_err(|error| error.to_string())?;
     Ok(Some(decoded))
 }
 
-fn percent_decode(input: &str, plus_as_space: bool) -> Result<String, String> {
+fn percent_decode(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -648,10 +705,6 @@ fn percent_decode(input: &str, plus_as_space: bool) -> Result<String, String> {
                 let low = hex_digit(bytes[index + 2])?;
                 out.push((high << 4) | low);
                 index += 3;
-            }
-            b'+' if plus_as_space => {
-                out.push(b' ');
-                index += 1;
             }
             byte => {
                 out.push(byte);
@@ -681,8 +734,8 @@ fn query_value(query: Option<&str>, key: &str) -> Result<Option<String>, String>
             continue;
         }
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(raw_key, true)? == key {
-            found = Some(percent_decode(raw_value, true)?);
+        if percent_decode(raw_key)? == key {
+            found = Some(percent_decode(raw_value)?);
         }
     }
     Ok(found)
@@ -981,4 +1034,51 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_connection_cache_evicts_beyond_its_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory");
+        SqliteStorage::initialize(&path).unwrap();
+        let settings = AppSettings::load(Some(temp.path().join("config.toml"))).unwrap();
+        let stores = StoreSet {
+            path,
+            settings,
+            instruction_path: None,
+            memories: Mutex::new(VecDeque::new()),
+        };
+        for index in 0..MAX_STORE_CONNECTIONS * 3 {
+            let name = format!("store-{index}");
+            let memory = stores.memory(&name).unwrap();
+            assert_eq!(memory.storage().store(), name);
+            assert!(
+                stores.memories.lock().unwrap().len() <= MAX_STORE_CONNECTIONS,
+                "{index}"
+            );
+        }
+        let cached: Vec<String> = stores
+            .memories
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(cached.len(), MAX_STORE_CONNECTIONS);
+        let first = cached.first().unwrap().clone();
+        stores.memory(&first).unwrap();
+        let cached_after: Vec<String> = stores
+            .memories
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(cached_after.len(), MAX_STORE_CONNECTIONS);
+        assert_eq!(cached_after.last(), Some(&first));
+    }
 }

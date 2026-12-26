@@ -328,3 +328,41 @@ async fn store_flag_and_env_select_named_stores_over_stdio() {
     assert_eq!(stored_notes(&env_dir), 0);
     assert_eq!(stored_notes_in(&env_dir, "env-store"), 1);
 }
+
+#[tokio::test]
+async fn stdio_named_store_uses_its_stored_config_without_user_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("memory");
+    let default = optmem::OptMem::new(optmem::storage::SqliteStorage::initialize(&dir).unwrap());
+    default
+        .configure(&[(optmem::ConfigKey::EntryChars, Some(20))])
+        .unwrap();
+    let work = optmem::OptMem::new(
+        optmem::storage::SqliteStorage::initialize_store(&dir, "work").unwrap(),
+    );
+    work.configure(&[(optmem::ConfigKey::EntryChars, Some(5))])
+        .unwrap();
+
+    let (client, child) =
+        connect(&["--memory-dir", dir.to_str().unwrap(), "--store", "work"]).await;
+    let denied = client
+        .call_tool(request("memory_note", json!({"text": "123456"})))
+        .await
+        .unwrap();
+    assert_eq!(denied.is_error, Some(true));
+    assert!(
+        denied.structured_content.as_ref().unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("limit 5")
+    );
+    let accepted = client
+        .call_tool(request("memory_note", json!({"text": "12345"})))
+        .await
+        .unwrap();
+    assert_eq!(accepted.is_error, Some(false));
+    close(client, child).await;
+    assert_eq!(stored_notes(&dir), 0);
+    assert_eq!(stored_notes_in(&dir, "work"), 1);
+    assert!(!dir.join(".test-config/optmem/config.toml").exists());
+}

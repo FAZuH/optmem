@@ -332,16 +332,34 @@ fn view_renders_bounded_lines_without_clock_text_or_prompts() {
     for i in 0..3 {
         memory.note(day(), &format!("fact {i}")).unwrap();
     }
+    assert_eq!(memory.view(Some(0)).unwrap(), "");
+    let one = memory.view(Some(1)).unwrap();
+    assert_eq!(one.lines().count(), 1);
+    assert!(!one.contains("Compress"));
     let two = memory.view(Some(2)).unwrap();
     assert_eq!(two.lines().count(), 2);
     assert!(two.contains("not compressed yet"));
     assert!(!two.contains("Compress"));
     assert_eq!(two, memory.view(Some(2)).unwrap());
-    assert_eq!(memory.view(Some(0)).unwrap(), "");
+    let three = memory.view(Some(3)).unwrap();
+    assert_eq!(three.lines().count(), 3);
+    assert!(three.contains("fact 0") && three.contains("fact 2"));
     memory.submit_summary(block("0-1"), "first pair").unwrap();
     let changed = memory.view(Some(2)).unwrap();
     assert!(changed.contains("first pair"));
     assert_ne!(two, changed);
+
+    for i in 3..8 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    for budget in 0..=8 {
+        let view = memory.view(Some(budget)).unwrap();
+        assert!(view.lines().count() <= budget, "{budget}: {view:?}");
+        assert_eq!(view.is_empty(), budget == 0);
+        assert!(!view.contains("Compress"));
+    }
+    assert_eq!(memory.view(Some(8)).unwrap().lines().count(), 8);
+    assert_eq!(memory.view(Some(20)).unwrap().lines().count(), 8);
 }
 
 #[test]

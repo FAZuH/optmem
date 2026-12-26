@@ -7,7 +7,7 @@ use std::{
 };
 
 use optmem::{
-    OptMem,
+    ConfigKey, OptMem,
     storage::{SqliteStorage, Storage},
 };
 use optmem_agent::CallToolRequestParams;
@@ -34,6 +34,10 @@ const WAIT: Duration = Duration::from_secs(5);
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}"#;
 
 fn command(root: &Path) -> Command {
+    command_with_init(root, true)
+}
+
+fn command_with_init(root: &Path, init: bool) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_optmem-mcp"));
     command
         .env("HOME", root.join("home"))
@@ -44,7 +48,12 @@ fn command(root: &Path) -> Command {
         .env_remove("OPTMEM_STORE")
         .env_remove("OPTMEM_INSTRUCTION_PATH")
         .env_remove("OPTMEM_MCP_TOKEN_FILE")
-        .args(["--transport", "http", "--init", "--config"])
+        .args(["--transport", "http"]);
+    if init {
+        command.arg("--init");
+    }
+    command
+        .arg("--config")
         .arg(root.join("config.toml"))
         .arg("--memory-dir")
         .arg(root.join("memory"))
@@ -225,6 +234,18 @@ async fn plain(
     token: Option<&str>,
     body: &str,
 ) -> HttpAnswer {
+    let host = server.addr.to_string();
+    plain_on_host(server, method, path, &host, token, body).await
+}
+
+async fn plain_on_host(
+    server: &Server,
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    body: &str,
+) -> HttpAnswer {
     let bearer = token.map(|token| format!("Bearer {token}"));
     let mut headers = Vec::new();
     if let Some(bearer) = &bearer {
@@ -233,8 +254,7 @@ async fn plain(
     if method == "POST" {
         headers.push(("Content-Type", "application/json"));
     }
-    let host = server.addr.to_string();
-    request(server.addr, method, path, &host, &headers, body).await
+    request(server.addr, method, path, host, &headers, body).await
 }
 
 async fn initialize_status(addr: SocketAddr, authorization: Option<&str>) -> u16 {
@@ -536,6 +556,182 @@ async fn plain_routes_validate_store_names_and_note_input() {
 }
 
 #[tokio::test]
+async fn view_lines_always_succeed_and_cut_at_line_boundaries() {
+    let server = start_with_token(&[]).await;
+    for i in 0..5 {
+        let answer = plain(
+            &server,
+            "POST",
+            "/note/notes",
+            Some(TOKEN),
+            &format!(r#"{{"text":"note {i}"}}"#),
+        )
+        .await;
+        assert_eq!(answer.status, 201);
+    }
+    let zero = plain(&server, "GET", "/view/notes?lines=0", Some(TOKEN), "").await;
+    assert_eq!(zero.status, 200);
+    assert_eq!(zero.body, "");
+    for lines in [1, 2, 3] {
+        let answer = plain(
+            &server,
+            "GET",
+            &format!("/view/notes?lines={lines}"),
+            Some(TOKEN),
+            "",
+        )
+        .await;
+        assert_eq!(answer.status, 200, "lines={lines}: {answer:?}");
+        assert!(answer.body.lines().count() <= lines);
+        assert!(!answer.body.is_empty());
+        assert!(!answer.body.contains("Compress"));
+    }
+    let five = plain(&server, "GET", "/view/notes?lines=5", Some(TOKEN), "").await;
+    assert_eq!(five.status, 200);
+    assert_eq!(five.body.lines().count(), 5);
+    assert!(five.body.contains("note 0") && five.body.contains("note 4"));
+    let six = plain(&server, "GET", "/view/notes?lines=6", Some(TOKEN), "").await;
+    assert_eq!(six.status, 200);
+    assert_eq!(six.body.lines().count(), 5);
+
+    for i in 5..7 {
+        let answer = plain(
+            &server,
+            "POST",
+            "/note/notes",
+            Some(TOKEN),
+            &format!(r#"{{"text":"note {i}"}}"#),
+        )
+        .await;
+        assert_eq!(answer.status, 201);
+    }
+    let one_seven = plain(&server, "GET", "/view/notes?lines=1", Some(TOKEN), "").await;
+    assert_eq!(one_seven.status, 200);
+    assert_eq!(one_seven.body.lines().count(), 1);
+    let three_seven = plain(&server, "GET", "/view/notes?lines=3", Some(TOKEN), "").await;
+    assert_eq!(three_seven.status, 200);
+    assert!(three_seven.body.lines().count() <= 3);
+
+    let added = plain(
+        &server,
+        "POST",
+        "/note/notes",
+        Some(TOKEN),
+        r#"{"text":"note 7"}"#,
+    )
+    .await;
+    assert_eq!(added.status, 201);
+    let four = plain(&server, "GET", "/view/notes?lines=4", Some(TOKEN), "").await;
+    assert_eq!(four.status, 200);
+    assert!(four.body.lines().count() <= 4);
+    let eight = plain(&server, "GET", "/view/notes?lines=8", Some(TOKEN), "").await;
+    assert_eq!(eight.status, 200);
+    assert_eq!(eight.body.lines().count(), 8);
+    let nine = plain(&server, "GET", "/view/notes?lines=9", Some(TOKEN), "").await;
+    assert_eq!(nine.status, 200);
+    assert_eq!(nine.body.lines().count(), 8);
+}
+
+#[tokio::test]
+async fn plus_in_query_stays_a_regex_quantifier() {
+    let server = start_with_token(&[]).await;
+    let note = plain(
+        &server,
+        "POST",
+        "/note/plus",
+        Some(TOKEN),
+        r#"{"text":"aab"}"#,
+    )
+    .await;
+    assert_eq!(note.status, 201);
+    let quantifier = plain(&server, "GET", "/recall/plus?q=a+", Some(TOKEN), "").await;
+    assert_eq!(quantifier.status, 200);
+    assert_eq!(quantifier.json()["total_matches"], 1);
+    assert_eq!(quantifier.json()["memories"][0]["text"], "aab");
+
+    let spaced = plain(
+        &server,
+        "POST",
+        "/note/spaces",
+        Some(TOKEN),
+        r#"{"text":"a b"}"#,
+    )
+    .await;
+    assert_eq!(spaced.status, 201);
+    let escaped_space = plain(&server, "GET", "/recall/spaces?q=a%20b", Some(TOKEN), "").await;
+    assert_eq!(escaped_space.status, 200);
+    assert_eq!(escaped_space.json()["total_matches"], 1);
+}
+
+#[tokio::test]
+async fn http_named_store_uses_its_own_stored_config_without_user_config() {
+    let root = tempfile::tempdir().unwrap();
+    let memory = root.path().join("memory");
+    let default = OptMem::new(SqliteStorage::initialize(&memory).unwrap());
+    default
+        .configure(&[(ConfigKey::EntryChars, Some(20))])
+        .unwrap();
+    let tight = OptMem::new(SqliteStorage::initialize_store(&memory, "tight").unwrap());
+    tight
+        .configure(&[(ConfigKey::EntryChars, Some(5))])
+        .unwrap();
+    let token = token_file(root.path(), &format!("agent {TOKEN}\n"), 0o600);
+    let mut command = command_with_init(root.path(), false);
+    command
+        .args(["--bind", "127.0.0.1:0", "--token-file"])
+        .arg(token);
+    let server = start(root, command).await;
+    assert!(!server.root.path().join("config.toml").exists());
+
+    let default_client = connect(server.addr).await;
+    call(
+        &default_client,
+        "memory_note",
+        json!({"text": "1234567890"}),
+    )
+    .await;
+    let too_long_default = call_raw(
+        &default_client,
+        "memory_note",
+        json!({"text": "x".repeat(21)}),
+    )
+    .await;
+    assert_eq!(too_long_default.is_error, Some(true));
+    assert!(
+        too_long_default.structured_content.as_ref().unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("limit 20")
+    );
+    default_client.cancel().await.unwrap();
+
+    let rejected = plain(
+        &server,
+        "POST",
+        "/note/tight",
+        Some(TOKEN),
+        r#"{"text":"1234567890"}"#,
+    )
+    .await;
+    assert_eq!(rejected.status, 400);
+    assert!(
+        rejected.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("limit 5")
+    );
+    let accepted = plain(
+        &server,
+        "POST",
+        "/note/tight",
+        Some(TOKEN),
+        r#"{"text":"12345"}"#,
+    )
+    .await;
+    assert_eq!(accepted.status, 201);
+}
+
+#[tokio::test]
 async fn plain_recall_and_view_match_tool_semantics_and_etag() {
     let server = start_with_token(&[]).await;
     for text in ["Alpha café", "Beta plan"] {
@@ -763,12 +959,88 @@ async fn only_listed_host_headers_are_accepted() {
 }
 
 #[tokio::test]
-async fn loopback_without_a_token_file_serves_openly() {
+async fn plain_routes_require_a_token_and_a_listed_host_in_every_mode() {
+    let server = start_with_token(&["--allowed-host", "plain.example:8787"]).await;
+    for (method, path, body) in [
+        ("GET", "/view/store", ""),
+        ("GET", "/recall/store?q=.", ""),
+        ("POST", "/note/store", r#"{"text":"denied"}"#),
+    ] {
+        let unlisted = plain_on_host(
+            &server,
+            method,
+            path,
+            "unlisted.example:8787",
+            Some(TOKEN),
+            body,
+        )
+        .await;
+        assert_eq!(unlisted.status, 403, "{method} {path}");
+        assert!(unlisted.json()["error"].as_str().is_some());
+        let missing = plain_on_host(&server, method, path, "plain.example:8787", None, body).await;
+        assert_eq!(missing.status, 401, "{method} {path}");
+        assert!(missing.json()["error"].as_str().is_some());
+    }
+    let note = plain_on_host(
+        &server,
+        "POST",
+        "/note/store",
+        "plain.example:8787",
+        Some(TOKEN),
+        r#"{"text":"listed host note"}"#,
+    )
+    .await;
+    assert_eq!(note.status, 201);
+    let view = plain_on_host(
+        &server,
+        "GET",
+        "/view/store",
+        "plain.example:8787",
+        Some(TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(view.status, 200);
+    assert!(view.body.contains("listed host note"));
+    let recall = plain_on_host(
+        &server,
+        "GET",
+        "/recall/store?q=listed",
+        "plain.example:8787",
+        Some(TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(recall.status, 200);
+    assert_eq!(recall.json()["total_matches"], 1);
+}
+
+#[tokio::test]
+async fn loopback_without_a_token_file_serves_mcp_openly_but_not_plain_routes() {
     let root = tempfile::tempdir().unwrap();
     let mut command = command(root.path());
     command.args(["--bind", "127.0.0.1:0"]);
     let server = start(root, command).await;
     assert_eq!(initialize_status(server.addr, None).await, 200);
+
+    for (method, path, body) in [
+        ("GET", "/view/store", ""),
+        ("GET", "/recall/store?q=.", ""),
+        ("POST", "/note/store", r#"{"text":"no token file"}"#),
+    ] {
+        let answer = plain(&server, method, path, None, body).await;
+        assert_eq!(answer.status, 401, "{method} {path}: {answer:?}");
+        assert!(answer.json()["error"].as_str().is_some());
+    }
+    let arbitrary = plain(
+        &server,
+        "POST",
+        "/note/store",
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        r#"{"text":"arbitrary token"}"#,
+    )
+    .await;
+    assert_eq!(arbitrary.status, 401);
 }
 
 #[tokio::test]

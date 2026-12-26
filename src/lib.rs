@@ -310,18 +310,22 @@ impl<S: Storage> OptMem<S> {
 
     /// Render the bounded memory view as one line per selected note or summary,
     /// at most `max_lines` lines, without compression prompts or clock text. A
-    /// missing summary appears as an empty summary rather than a prompt. The
-    /// result is byte-identical until a note or summary changes.
+    /// missing summary appears as an empty summary rather than a prompt. Small
+    /// budgets cut the finest-tile view at a line boundary instead of failing.
+    /// The result is byte-identical until a note or summary changes.
     pub fn view(&self, max_lines: Option<usize>) -> Result<String> {
         let mut tx = self.storage.transaction()?;
         let config = self.transaction_config(&mut *tx)?;
         let count = tx.entry_count()?;
-        let max_lines = max_lines.unwrap_or(config.wake_lines);
-        if count == 0 || max_lines == 0 {
+        let limit = max_lines.unwrap_or(config.wake_lines);
+        if count == 0 || limit == 0 {
             return Ok(String::new());
         }
+        // `cover` needs at least one block per set bit of `count`; render that
+        // finest minimal cover and cut it to the requested line count.
+        let budget = limit.max(count.count_ones() as usize);
         let mut body = String::new();
-        for block in cover(count, max_lines)? {
+        for block in cover(count, budget)?.into_iter().take(limit) {
             let entry = view(&mut *tx, block)?;
             body.push_str(&entry.to_string());
             body.push('\n');
