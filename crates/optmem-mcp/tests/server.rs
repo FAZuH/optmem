@@ -77,10 +77,14 @@ async fn initialize_lists_tools_and_completes_a_memory_lifecycle() {
         .await
         .unwrap();
     assert_eq!(data(&next)["result"]["next_compression"]["block"], "0-1");
+    let version = data(&next)["result"]["next_compression"]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let saved = client
         .call_tool(request(
             "memory_nap",
-            json!({"block": "0-1", "text": "both originals"}),
+            json!({"block": "0-1", "text": "both originals", "version": version}),
         ))
         .await
         .unwrap();
@@ -129,6 +133,15 @@ async fn protocol_errors_and_execution_errors_stay_distinct() {
             .await
             .is_err()
     );
+    assert!(
+        client
+            .call_tool(request(
+                "memory_nap",
+                json!({"block": "0-1", "text": "missing version"})
+            ))
+            .await
+            .is_err()
+    );
     let invalid = client
         .call_tool(request("memory_note", json!({"text": ""})))
         .await
@@ -166,7 +179,7 @@ async fn read_only_connections_reject_hidden_and_lifecycle_writes() {
     let denied = client
         .call_tool(request(
             "memory_nap",
-            json!({"block": "0-1", "text": "unauthorized"}),
+            json!({"block": "0-1", "text": "unauthorized", "version": "v"}),
         ))
         .await
         .unwrap();
@@ -182,8 +195,12 @@ async fn explicitly_enabled_forget_is_available_over_mcp() {
     let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 7).unwrap();
     memory.note(date, "one").unwrap();
     memory.note(date, "two").unwrap();
+    let version = memory
+        .current_version("0-1".parse().unwrap())
+        .unwrap()
+        .unwrap();
     memory
-        .submit_summary("0-1".parse().unwrap(), "both")
+        .submit_summary("0-1".parse().unwrap(), &version, "both")
         .unwrap();
     let tools = MemoryTools::new(memory.clone()).with_policy(ToolPolicy {
         allow_notes: true,

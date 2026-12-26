@@ -26,6 +26,10 @@ pub enum Error {
     CorruptLog { id: u64, reason: String },
     #[error("Wrong block: {requested}. Blocks are built in order; the next is {next}. Run nap.")]
     WrongBlock { requested: Block, next: Block },
+    #[error(
+        "The summary of #{block} is stale: its sources changed. The next request is #{next}. Run nap."
+    )]
+    StaleVersion { block: Block, next: Block },
     #[error("T={snapshot}, but the log holds {count} memories. Run wake.")]
     FutureSnapshot { snapshot: u64, count: u64 },
     #[error("WAKE_LINES={budget} cannot cover this snapshot: at least {minimum} lines are needed.")]

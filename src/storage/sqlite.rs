@@ -713,6 +713,20 @@ impl StorageTransaction for Transaction<'_> {
         self.write(|connection| insert_summary(connection, store, block, text))
     }
 
+    fn write_summary(&mut self, block: Block, text: &str) -> Result<()> {
+        block.require_summary()?;
+        let store = self.store;
+        self.write(|connection| {
+            connection
+                .execute(
+                    "INSERT INTO summaries (store, size, lo, text) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(store, size, lo) DO UPDATE SET text = excluded.text",
+                    params![store, signed(block.size())?, signed(block.lo())?, text],
+                )
+                .map(drop)
+        })
+    }
+
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()> {
         check_level(size)?;
         let (Ok(signed_size), Ok(from)) = (

@@ -28,9 +28,21 @@ impl MemoryStorage {
 
 /// How to reverse one write.
 enum Undo {
-    Entries { len: usize },
-    Append { size: u64 },
-    Truncate { size: u64, removed: Vec<String> },
+    Entries {
+        len: usize,
+    },
+    Append {
+        size: u64,
+    },
+    Replace {
+        size: u64,
+        index: usize,
+        previous: String,
+    },
+    Truncate {
+        size: u64,
+        removed: Vec<String>,
+    },
     Config(ConfigOverrides),
 }
 
@@ -46,6 +58,17 @@ impl Drop for Transaction<'_> {
                 Undo::Entries { len } => self.state.entries.truncate(len),
                 Undo::Append { size } => {
                     self.state.summaries.entry(size).or_default().pop();
+                }
+                Undo::Replace {
+                    size,
+                    index,
+                    previous,
+                } => {
+                    if let Some(level) = self.state.summaries.get_mut(&size)
+                        && let Some(slot) = level.get_mut(index)
+                    {
+                        *slot = previous;
+                    }
                 }
                 Undo::Truncate { size, removed } => {
                     self.state
@@ -106,12 +129,19 @@ impl StorageTransaction for Transaction<'_> {
     }
     fn read_summary(&mut self, block: Block) -> Result<Option<String>> {
         block.require_summary()?;
-        Ok(self
+        let text = self
             .state
             .summaries
             .get(&block.size())
             .and_then(|v| v.get((block.lo() / block.size()) as usize))
-            .cloned())
+            .cloned();
+        match text {
+            Some(text) if text.trim().is_empty() => Err(Error::CorruptSummary {
+                block,
+                reason: "blank".into(),
+            }),
+            other => Ok(other),
+        }
     }
     fn append_summary(&mut self, block: Block, text: &str) -> Result<()> {
         block.require_summary()?;
@@ -123,6 +153,29 @@ impl StorageTransaction for Transaction<'_> {
         }
         level.push(text.to_owned());
         self.undo.push(Undo::Append { size: block.size() });
+        Ok(())
+    }
+    fn write_summary(&mut self, block: Block, text: &str) -> Result<()> {
+        block.require_summary()?;
+        let size = block.size();
+        let index = (block.lo() / size) as usize;
+        let level = self.state.summaries.entry(size).or_default();
+        if index > level.len() {
+            return Err(Error::Storage(
+                "summary write is not at a contiguous slot".into(),
+            ));
+        }
+        if index == level.len() {
+            level.push(text.to_owned());
+            self.undo.push(Undo::Append { size });
+        } else {
+            let previous = std::mem::replace(&mut level[index], text.to_owned());
+            self.undo.push(Undo::Replace {
+                size,
+                index,
+                previous,
+            });
+        }
         Ok(())
     }
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()> {

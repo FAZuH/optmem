@@ -18,7 +18,7 @@ fn settle<S: Storage>(memory: &OptMem<S>) -> usize {
     while let Some(request) = memory.next_compression(None).unwrap() {
         assert_eq!(
             memory
-                .submit_summary(request.block, "lasting facts")
+                .submit_summary(request.block, &request.version, "lasting facts")
                 .unwrap(),
             SummaryStatus::Saved
         );
@@ -40,24 +40,25 @@ fn exercise_backend<S: Storage>(store: S) {
     memory
         .configure(&[(ConfigKey::WakeLines, Some(8))])
         .unwrap();
-    assert!(matches!(
-        memory.wake(1, None).unwrap(),
-        Wake::NeedsCompression { .. }
-    ));
+    assert!(matches!(memory.wake(1, None).unwrap(), Wake::Ready(_)));
     let request = memory.next_compression(None).unwrap().unwrap();
     assert_eq!(request.block, block("0-1"));
     assert_eq!(request.sources.len(), 2);
     assert_eq!(request.remaining, 30);
     assert!(matches!(
-        memory.submit_summary(block("0-3"), "out of order"),
+        memory.submit_summary(block("0-3"), "wrong", "out of order"),
         Err(Error::WrongBlock { .. })
     ));
     assert_eq!(
-        memory.submit_summary(block("0-1"), "first pair").unwrap(),
+        memory
+            .submit_summary(block("0-1"), &request.version, "first pair")
+            .unwrap(),
         SummaryStatus::Saved
     );
     assert_eq!(
-        memory.submit_summary(block("0-1"), "overwrite").unwrap(),
+        memory
+            .submit_summary(block("0-1"), "stale", "overwrite")
+            .unwrap(),
         SummaryStatus::AlreadySettled
     );
     assert_eq!(settle(&memory), 30);
@@ -77,8 +78,10 @@ fn exercise_backend<S: Storage>(store: S) {
         "#0-1 first pair"
     );
     assert_eq!(
-        memory.submit_summary(block("0-1"), "overwrite").unwrap(),
-        SummaryStatus::NothingPending
+        memory
+            .submit_summary(block("0-1"), "stale", "overwrite")
+            .unwrap(),
+        SummaryStatus::AlreadySettled
     );
     let gone = memory.forget(block("0-7")).unwrap();
     assert_eq!(gone.len(), 7);
@@ -87,10 +90,7 @@ fn exercise_backend<S: Storage>(store: S) {
         memory.zoom(block("0-15")).unwrap()[0],
         MemoryView::Summary { text: None, .. }
     ));
-    assert!(matches!(
-        memory.wake(1, None).unwrap(),
-        Wake::NeedsCompression { .. }
-    ));
+    assert!(matches!(memory.wake(1, None).unwrap(), Wake::Ready(_)));
     assert_eq!(settle(&memory), 7);
     assert!(matches!(memory.wake(1, None).unwrap(), Wake::Ready(_)));
     assert!(memory.forget(block("1024-1025")).is_err());
@@ -198,7 +198,11 @@ fn utf8_and_single_line_limits_are_byte_based() {
         280
     );
     assert_eq!(memory.note(day(), "  café  ").unwrap().text, "café");
-    assert!(memory.submit_summary(block("0-1"), "two\nlines").is_err());
+    assert!(
+        memory
+            .submit_summary(block("0-1"), "", "two\nlines")
+            .is_err()
+    );
     assert_eq!(memory.pending_count(None).unwrap(), 1);
     memory
         .configure(&[(ConfigKey::EntryChars, Some(10))])
@@ -321,7 +325,9 @@ fn large_compressions_use_two_summaries_small_ones_use_raw() {
                     .all(|v| matches!(v, MemoryView::Summary { text: Some(_), .. }))
             );
         }
-        memory.submit_summary(request.block, "summary").unwrap();
+        memory
+            .submit_summary(request.block, &request.version, "summary")
+            .unwrap();
     }
 }
 
@@ -338,13 +344,18 @@ fn view_renders_bounded_lines_without_clock_text_or_prompts() {
     assert!(!one.contains("Compress"));
     let two = memory.view(Some(2)).unwrap();
     assert_eq!(two.lines().count(), 2);
-    assert!(two.contains("not compressed yet"));
+    assert!(two.contains("fact 0"));
+    assert!(two.contains("fact 1"));
+    assert!(!two.contains("not compressed yet"));
     assert!(!two.contains("Compress"));
     assert_eq!(two, memory.view(Some(2)).unwrap());
     let three = memory.view(Some(3)).unwrap();
     assert_eq!(three.lines().count(), 3);
     assert!(three.contains("fact 0") && three.contains("fact 2"));
-    memory.submit_summary(block("0-1"), "first pair").unwrap();
+    let version = memory.current_version(block("0-1")).unwrap().unwrap();
+    memory
+        .submit_summary(block("0-1"), &version, "first pair")
+        .unwrap();
     let changed = memory.view(Some(2)).unwrap();
     assert!(changed.contains("first pair"));
     assert_ne!(two, changed);
@@ -360,6 +371,57 @@ fn view_renders_bounded_lines_without_clock_text_or_prompts() {
     }
     assert_eq!(memory.view(Some(8)).unwrap().lines().count(), 8);
     assert_eq!(memory.view(Some(20)).unwrap().lines().count(), 8);
+}
+
+#[test]
+fn missing_or_corrupt_summaries_expand_but_stale_versions_are_refused() {
+    let memory = OptMem::new(MemoryStorage::new());
+    for i in 0..4 {
+        memory.note(day(), &format!("note {i}")).unwrap();
+    }
+    memory
+        .configure(&[(ConfigKey::WakeLines, Some(2))])
+        .unwrap();
+    assert!(matches!(memory.wake(1, None).unwrap(), Wake::Ready(_)));
+    let jobs = memory.due_jobs().unwrap();
+    assert_eq!(
+        jobs.iter().map(|job| job.block).collect::<Vec<_>>(),
+        [block("0-1"), block("2-3"), block("0-3")]
+    );
+    let job = jobs.iter().find(|job| job.block == block("0-3")).unwrap();
+    assert_eq!(job.max_bytes, 280);
+    assert_eq!(job.sources.len(), 4);
+    assert!(!job.version.is_empty());
+    let manifest = memory.view(Some(4)).unwrap();
+    assert_eq!(manifest, memory.view(Some(4)).unwrap());
+    assert!(manifest.contains("note 0"));
+    assert!(manifest.contains("note 3"));
+    assert!(!manifest.contains("Compress"));
+    let saved = memory
+        .submit_summary(block("0-1"), &jobs[0].version, "pair")
+        .unwrap();
+    assert_eq!(saved, SummaryStatus::Saved);
+    assert_eq!(
+        memory
+            .submit_summary(block("0-1"), "anything", "again")
+            .unwrap(),
+        SummaryStatus::AlreadySettled
+    );
+    let current = memory.due_jobs().unwrap();
+    assert_eq!(current[0].block, block("2-3"));
+    assert_eq!(current[0].version, jobs[1].version);
+    assert!(matches!(
+        memory.submit_summary(block("2-3"), "wrong version", "stale"),
+        Err(Error::StaleVersion { .. })
+    ));
+    memory
+        .submit_summary(block("2-3"), &current[0].version, "second pair")
+        .unwrap();
+    let gone = memory.forget(block("0-1")).unwrap();
+    assert!(!gone.is_empty());
+    let view = memory.view(None).unwrap();
+    assert!(view.contains("note 0"));
+    assert!(view.contains("note 1"));
 }
 
 #[test]

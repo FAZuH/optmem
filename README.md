@@ -203,9 +203,9 @@ it contains no compression prompts. List that file as an agent instruction file
 so the agent reads it at startup and after compaction. For example, add
 `"instructions": ["MEMORY.md"]` to the agent's config. A snapshot starts with a
 generated header, then one `wake` line per selected memory or summary, then the
-three usage sections. If a compression is still due, the snapshot says which
-block to compress instead of failing the write. The file is generated output,
-not a second store: edit memories only through `memo`.
+three usage sections. A summary that is missing, blank or corrupt expands into the
+notes underneath instead of showing a prompt. The file is generated output, not a
+second store: edit memories only through `memo`.
 
 ## Library
 
@@ -221,13 +221,14 @@ fn main() -> optmem::Result<()> {
 
     if let Some(request) = memory.next_compression(None)? {
         // Use request.sources to produce a faithful summary.
-        memory.submit_summary(request.block, "Caller-supplied summaries; replaceable storage")?;
+        memory.submit_summary(
+            request.block,
+            &request.version,
+            "Caller-supplied summaries; replaceable storage",
+        )?;
     }
-    match memory.wake(1, None)? {
-        Wake::Ready(page) => {
-            for entry in page.entries { println!("{entry}"); }
-        }
-        Wake::NeedsCompression { request, .. } => println!("Compress {} first", request.block),
+    if let Wake::Ready(page) = memory.wake(1, None)? {
+        for entry in page.entries { println!("{entry}"); }
     }
     Ok(())
 }
@@ -275,7 +276,8 @@ own connection, and transactions still serialize writes on the database's write
 lock: processes take turns, waiting up to a minute for a busy database. The
 schema has a version; a database from a newer version is refused. Forgetting
 summaries never changes notes. `OptMem::view(lines)` renders the bounded memory
-view without compression prompts or clock text.
+view without compression prompts or clock text, expanding any missing, blank or
+corrupt summary into the notes beneath it.
 
 The store directory must be on a local filesystem: **network filesystems are not
 supported**, because WAL needs shared memory. To share a memory between machines,
@@ -395,19 +397,18 @@ claiming to inherit unavailable context or relying on client sampling support:
 
 1. Call `memory_wake` with `{}` at startup or after compaction. For subsequent
    pages, supply its `snapshot` and the next `part`; finish only when `awake=true`.
-2. If wake returns `state="needs_compression"`, summarize the supplied request's
-   sources using the calling agent's current context, submit via `memory_nap`,
-   then retry wake. This state is a successful control response, not an empty
-   or completed memory context.
-3. After a note reports pending work, call `memory_nap` with `{}`. Submit with
-   `{"block":"0-1","text":"faithful summary"}` and follow `next_compression`
-   until it is null. Preserve lasting facts and corrections; invent nothing.
+   Wake is always `ready`; a summary that is missing, blank or corrupt expands
+   into the notes underneath, and `next_compression` offers a due job.
+2. After a note reports pending work, call `memory_nap` with `{}`. Submit with
+   `{"block":"0-1","version":"<from the request>","text":"faithful summary"}` and
+   follow `next_compression` until it is null. Preserve lasting facts and
+   corrections; invent nothing.
 
-Both summary fields are required together. Requests are built in order, validated
-against the configured byte limit, and cannot overwrite a settled summary.
-After a concurrent forget/rebuild, discard old compression requests and query nap
-again: block ordering is checked, but requests are not generation-versioned yet.
-If a summary was accepted but fetching the next request fails, its receipt retains
+Block, text and version are required together. Requests are built in order and
+validated against the configured byte limit; a settled summary is never
+overwritten. A summary's version hashes its block key and source texts; a stale
+or wrong version is refused and names the next request. If a summary was
+accepted but fetching the next request fails, its receipt retains
 the submission status and includes `maintenance_warning`; do not mistake that for
 a failed save. Read-only connections needing compression must ask an authorized
 operator. In-process harness adapters can later automate this loop after their
@@ -476,16 +477,24 @@ Plain HTTP routes use the same bearer tokens and store names:
   using the recall tool's truncation rule.
 - `GET /view/<name>?lines=<n>` (any role) returns `text/plain; charset=utf-8` with
   at most `n` lines of the memory view (default `wake_lines`), never compression
-  prompts or clock text. Small values are cut at a line boundary instead of
-  failing; `lines=0` is empty. A missing store answers `200` with an empty
-  body/list. The body is byte-identical until a note or summary changes; `ETag`
-  hashes the body and a matching `If-None-Match` returns `304`.
+  prompts or clock text. Missing, blank or corrupt summaries expand into the
+  notes underneath. Small values are cut at a line boundary instead of failing;
+  `lines=0` is empty. A missing store answers `200` with an empty body/list. The
+  body is byte-identical until a note or summary changes; `ETag` hashes the body
+  and a matching `If-None-Match` returns `304`.
+- `GET /due/<name>` (summarizer or admin) returns `{"jobs":[{"block":"#4-7","size":4,"sources":[...],"max_bytes":280,"version":"<hash>"}]}` for blocks whose summary is missing, blank or corrupt and whose sources exist, in build order. Sources use the wake/compression node shapes.
+- `POST /summary/<name>` (summarizer or admin) takes
+  `{"block":"#4-7","version":"<hash>","text":"..."}`. Success is `200` with
+  `{"block":"#4-7","status":"saved"}`; a block that already has a settled summary
+  returns `200` with `status:"already_settled"` whatever the version; a stale or
+  wrong version returns `409`; bad text or a malformed, unknown or not-due block
+  returns `400`.
 
 Plain-route errors are JSON `{"error": "<message>"}` with `400` bad input or store
-name, `401` missing or bad bearer token, and `403` insufficient role or unlisted
-`Host`. Plain routes always require a valid bearer token, even on loopback without
-a `--token-file`; without one they answer `401`. They also accept only the same
-`Host` values as `/mcp` (`403` otherwise).
+name, `401` missing or bad bearer token, `403` insufficient role or unlisted
+`Host`, and `409` stale summary version. Plain routes always require a valid
+bearer token, even on loopback without a `--token-file`; without one they answer
+`401`. They also accept only the same `Host` values as `/mcp` (`403` otherwise).
 
 The server refuses to start, before `--init` touches the store or config, when:
 

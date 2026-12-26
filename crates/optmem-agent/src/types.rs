@@ -45,13 +45,16 @@ fn first_part() -> usize {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NapParams {
-    /// Omit both fields to read the next compression request. Otherwise supply
-    /// the inclusive block ID from that request together with its summary text.
+    /// Omit all three fields to read the next compression request. Otherwise
+    /// supply the inclusive block ID, its version and its summary text.
     #[serde(default)]
     pub block: Option<String>,
     /// One faithful summary line, within the requested UTF-8 byte limit.
     #[serde(default)]
     pub text: Option<String>,
+    /// Version from the compression request; a stale version is refused.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -107,6 +110,8 @@ pub struct CompressionTask {
     pub max_bytes: usize,
     /// Number of other pending compressions after this one.
     pub remaining: u64,
+    /// Hash of the block and its sources; submit it unchanged with the summary.
+    pub version: String,
 }
 
 impl From<CompressionRequest> for CompressionTask {
@@ -116,6 +121,7 @@ impl From<CompressionRequest> for CompressionTask {
             sources: request.sources.into_iter().map(Into::into).collect(),
             max_bytes: request.max_bytes,
             remaining: request.remaining,
+            version: request.version,
         }
     }
 }
