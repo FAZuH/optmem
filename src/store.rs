@@ -1,6 +1,7 @@
 //! Named store identifiers shared by storage, CLI and HTTP bindings.
 
-use crate::{Error, Result};
+use crate::Error;
+use crate::Result;
 
 /// Validate an explicit store name: `[A-Za-z0-9._-]` segments joined by `/`.
 /// Empty, `.` and `..` segments are rejected. The default store has no name and

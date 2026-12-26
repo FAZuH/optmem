@@ -1,10 +1,18 @@
-use std::{io::Cursor, sync::Arc};
+use std::io::Cursor;
+use std::sync::Arc;
 
 use chrono::NaiveDate;
-use optmem::{
-    Block, ConfigKey, Error, MemoryView, OptMem, SummaryStatus, Wake, cover,
-    storage::{MemoryStorage, SqliteStorage, Storage},
-};
+use optmem::Block;
+use optmem::ConfigKey;
+use optmem::Error;
+use optmem::MemoryView;
+use optmem::OptMem;
+use optmem::SummaryStatus;
+use optmem::Wake;
+use optmem::cover;
+use optmem::storage::MemoryStorage;
+use optmem::storage::SqliteStorage;
+use optmem::storage::Storage;
 
 fn day() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 10, 7).unwrap()

@@ -1,11 +1,17 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, MutexGuard},
-};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 
-use crate::{Block, Config, ConfigOverrides, Error, Memory, NewMemory, Result};
-
-use super::{Storage, StorageTransaction, check_level};
+use super::Storage;
+use super::StorageTransaction;
+use super::check_level;
+use crate::Block;
+use crate::Config;
+use crate::ConfigOverrides;
+use crate::Error;
+use crate::Memory;
+use crate::NewMemory;
+use crate::Result;
 
 /// A thread-safe backend with no filesystem access. Share with `Arc` for one identity.
 #[derive(Default)]

@@ -1,6 +1,9 @@
-use std::{fs, path::Path, process::Command};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
-use optmem::{settings::AppSettings, storage::SqliteStorage};
+use optmem::settings::AppSettings;
+use optmem::storage::SqliteStorage;
 
 fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_memo"));

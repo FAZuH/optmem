@@ -17,15 +17,18 @@ pub mod settings;
 pub mod storage;
 pub mod store;
 
-use std::{collections::VecDeque, io::BufRead};
-
-use chrono::{Datelike, NaiveDate};
-use regex::RegexBuilder;
-use storage::{Storage, StorageTransaction};
+use std::collections::VecDeque;
+use std::io::BufRead;
 
 pub use blocks::cover;
-pub use error::{Error, Result};
+use chrono::Datelike;
+use chrono::NaiveDate;
+pub use error::Error;
+pub use error::Result;
 pub use model::*;
+use regex::RegexBuilder;
+use storage::Storage;
+use storage::StorageTransaction;
 
 pub const RAW_MAX: u64 = 16;
 

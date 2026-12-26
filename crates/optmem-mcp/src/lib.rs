@@ -4,16 +4,19 @@
 use chrono::Local;
 use optmem::storage::Storage;
 use optmem_agent::MemoryTools;
-use rmcp::{
-    RoleServer, ServerHandler,
-    model::{
-        CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    },
-    service::RequestContext,
-};
-
 pub use rmcp;
+use rmcp::RoleServer;
+use rmcp::ServerHandler;
+use rmcp::model::CallToolRequestParams;
+use rmcp::model::CallToolResponse;
+use rmcp::model::ErrorData;
+use rmcp::model::Implementation;
+use rmcp::model::ListToolsResult;
+use rmcp::model::PaginatedRequestParams;
+use rmcp::model::ServerCapabilities;
+use rmcp::model::ServerConfig;
+use rmcp::model::Tool;
+use rmcp::service::RequestContext;
 
 /// Bind one MCP connection to one preselected memory identity.
 pub struct OptMemServer<S: Storage> {

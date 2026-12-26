@@ -1,16 +1,18 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-    time::Duration,
-};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+use std::time::Duration;
 
 use fs2::FileExt;
-use optmem::{
-    Block, ConfigKey, Error, OptMem,
-    storage::{DATABASE_FILE, SqliteStorage},
-};
+use optmem::Block;
+use optmem::ConfigKey;
+use optmem::Error;
+use optmem::OptMem;
+use optmem::storage::DATABASE_FILE;
+use optmem::storage::SqliteStorage;
 
 fn block(id: &str) -> Block {
     id.parse().unwrap()

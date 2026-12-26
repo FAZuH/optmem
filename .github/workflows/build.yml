@@ -1,0 +1,88 @@
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      binary-name:
+        description: 'Binary name, passed by _release.yml'
+        required: false
+        type: string
+        default: ''
+      cargo-build-args:
+        description: 'Arguments to pass to cargo build'
+        required: false
+        type: string
+        default: '--all-features --all-targets'
+      upload-binary:
+        description: 'Whether to upload the binary artifact'
+        required: false
+        type: boolean
+        default: false
+      release:
+        description: 'Whether this is a release build (affects artifact path)'
+        required: false
+        type: boolean
+        default: false
+      require-patched-cargo:
+        description: 'Fail if patched Cargo.toml artifact is not found'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-binary:
+    name: Build Binary (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci"
+          add-job-id-key: false
+
+      - name: Restore patched manifests
+        id: download-cargo
+        uses: actions/cache/restore@v4
+        with:
+          key: release-manifests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            Cargo.toml
+            Cargo.lock
+            crates/**/Cargo.toml
+            crates/**/Cargo.lock
+          fail-on-cache-miss: false
+        continue-on-error: true
+
+      - name: Verify Patched Cargo.toml
+        if: inputs.require-patched-cargo && steps.download-cargo.outputs.cache-hit != 'true'
+        run: |
+          echo "::error::Patched Cargo.toml artifact is required but was not found. Ensure patch-version ran before this job."
+          exit 1
+
+      - name: Build
+        run: cargo build ${{ inputs.cargo-build-args }}
+
+      - name: Prepare Artifact
+        if: inputs.upload-binary
+        run: |
+          mkdir -p artifacts
+          cp target/${{ inputs.release && 'release' || 'debug' }}/memo artifacts/memo-linux-x64
+          chmod +x artifacts/memo-linux-x64
+
+      - name: Upload Binary Artifact
+        if: inputs.upload-binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: memo-linux-x64
+          path: artifacts/memo-linux-x64

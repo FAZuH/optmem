@@ -1,47 +1,66 @@
-use std::{
-    collections::VecDeque,
-    fs::File,
-    future::IntoFuture,
-    io::Read,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    str::FromStr,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::future::IntoFuture;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
 
-use axum::{
-    Router, body,
-    extract::{Extension, Request, State},
-    http::{HeaderValue, StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
+use axum::Router;
+use axum::body;
+use axum::extract::Extension;
+use axum::extract::Request;
+use axum::extract::State;
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::http::header;
+use axum::middleware::Next;
+use axum::middleware::{self};
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::routing::get;
+use axum::routing::post;
 use chrono::Local;
-use clap::{Parser, ValueEnum};
-use optmem::{
-    Block, Error, Memory, OptMem, SummaryStatus, instructions, settings::AppSettings,
-    storage::SqliteStorage,
-};
-use optmem_agent::{MemoryTools, ToolPolicy, tool_definitions, types::MemoryNode};
+use clap::Parser;
+use clap::ValueEnum;
+use optmem::Block;
+use optmem::Error;
+use optmem::Memory;
+use optmem::OptMem;
+use optmem::SummaryStatus;
+use optmem::instructions;
+use optmem::settings::AppSettings;
+use optmem::storage::SqliteStorage;
+use optmem_agent::MemoryTools;
+use optmem_agent::ToolPolicy;
+use optmem_agent::tool_definitions;
+use optmem_agent::types::MemoryNode;
 use optmem_mcp::INSTRUCTIONS;
-use rmcp::{
-    RoleServer, ServerHandler, ServiceExt,
-    model::{
-        CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    },
-    service::RequestContext,
-    transport::{
-        stdio,
-        streamable_http_server::{
-            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
-        },
-    },
-};
-use serde::{Deserialize, Serialize};
+use rmcp::RoleServer;
+use rmcp::ServerHandler;
+use rmcp::ServiceExt;
+use rmcp::model::CallToolRequestParams;
+use rmcp::model::CallToolResponse;
+use rmcp::model::ErrorData;
+use rmcp::model::Implementation;
+use rmcp::model::ListToolsResult;
+use rmcp::model::PaginatedRequestParams;
+use rmcp::model::ServerCapabilities;
+use rmcp::model::ServerConfig;
+use rmcp::model::Tool;
+use rmcp::service::RequestContext;
+use rmcp::transport::stdio;
+use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
+use rmcp::transport::streamable_http_server::StreamableHttpService;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -469,7 +488,8 @@ async fn serve_stdio(tools: MemoryTools<SqliteStorage>) -> Result<(), Box<dyn st
 async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
+        use tokio::signal::unix::SignalKind;
+        use tokio::signal::unix::signal;
         let mut terminate = signal(SignalKind::terminate())?;
         tokio::select! {
             result = tokio::signal::ctrl_c() => result,

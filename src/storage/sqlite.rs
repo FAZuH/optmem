@@ -1,20 +1,35 @@
-use std::{
-    fs,
-    io::Write as _,
-    path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
-    thread,
-    time::{Duration, Instant},
-};
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::Connection;
+use rusqlite::ErrorCode;
+use rusqlite::OpenFlags;
+use rusqlite::OptionalExtension;
+use rusqlite::TransactionBehavior;
+use rusqlite::params;
 
-use crate::{
-    Block, Config, ConfigKey, ConfigOverrides, Error, Memory, NewMemory, Result, error::io,
-    parse_date,
-};
-
-use super::{Storage, StorageTransaction, check_level, legacy};
+use super::Storage;
+use super::StorageTransaction;
+use super::check_level;
+use super::legacy;
+use crate::Block;
+use crate::Config;
+use crate::ConfigKey;
+use crate::ConfigOverrides;
+use crate::Error;
+use crate::Memory;
+use crate::NewMemory;
+use crate::Result;
+use crate::error::io;
+use crate::parse_date;
 
 /// The database inside a store directory.
 pub const DATABASE_FILE: &str = "optmem.db";
@@ -424,7 +439,8 @@ fn create_private_like_log(root: &Path, database: &Path) -> Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
         let log = root.join(legacy::LOG_FILE);
         let mode = fs::metadata(&log)
             .map_err(|e| io(&log, e))?

@@ -1,4 +1,6 @@
-use crate::{Block, Error, Result};
+use crate::Block;
+use crate::Error;
+use crate::Result;
 
 fn at_alpha(count: u64, alpha: f64) -> Vec<Block> {
     // u128 permits a root above u64::MAX without overflowing public IDs.

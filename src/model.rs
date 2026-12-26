@@ -1,8 +1,11 @@
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 use chrono::NaiveDate;
 
-use crate::{Error, Result};
+use crate::Error;
+use crate::Result;
 
 /// An aligned, power-of-two half-open range. Singletons represent raw memories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

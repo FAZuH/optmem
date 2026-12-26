@@ -24,5 +24,11 @@ mod tools;
 pub mod types;
 
 pub use rmcp;
-pub use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorData, Tool, ToolAnnotations};
-pub use tools::{MemoryTools, ToolPolicy, tool_definitions};
+pub use rmcp::model::CallToolRequestParams;
+pub use rmcp::model::CallToolResult;
+pub use rmcp::model::ErrorData;
+pub use rmcp::model::Tool;
+pub use rmcp::model::ToolAnnotations;
+pub use tools::MemoryTools;
+pub use tools::ToolPolicy;
+pub use tools::tool_definitions;
