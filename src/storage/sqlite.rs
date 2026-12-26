@@ -456,6 +456,27 @@ fn sql_integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(|_| Error::Storage(format!("{value} is too large to store")))
 }
 
+fn last_summary_lo(
+    connection: &Connection,
+    database: &Path,
+    store: &str,
+    size: u64,
+) -> Result<Option<u64>> {
+    check_level(size)?;
+    let Ok(signed_size) = i64::try_from(size) else {
+        return Ok(None);
+    };
+    let last: Option<i64> = connection
+        .query_row(
+            "SELECT lo FROM summaries WHERE store = ?1 AND size = ?2 ORDER BY lo DESC LIMIT 1",
+            params![store, signed_size],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(failed(database))?;
+    Ok(last.map(|lo| lo as u64))
+}
+
 fn last_id(connection: &Connection, store: &str) -> rusqlite::Result<Option<i64>> {
     connection
         .query_row(
@@ -676,16 +697,47 @@ impl StorageTransaction for Transaction<'_> {
         let Ok(signed_size) = i64::try_from(size) else {
             return Ok(0);
         };
-        let last: Option<i64> = self
+        let count: i64 = self
             .connection
             .query_row(
-                "SELECT lo FROM summaries WHERE store = ?1 AND size = ?2 ORDER BY lo DESC LIMIT 1",
+                "SELECT COUNT(*) FROM summaries WHERE store = ?1 AND size = ?2",
                 params![self.store, signed_size],
                 |row| row.get(0),
             )
-            .optional()
             .map_err(failed(self.database))?;
-        Ok(last.map_or(0, |lo| lo as u64 / size + 1))
+        Ok(count.max(0) as u64)
+    }
+
+    fn summaries_from(&mut self, size: u64, from: u64) -> Result<Vec<Block>> {
+        check_level(size)?;
+        let (Ok(signed_size), Ok(signed_from)) = (i64::try_from(size), i64::try_from(from)) else {
+            return Ok(Vec::new());
+        };
+        let error = failed(self.database);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT lo FROM summaries
+                 WHERE store = ?1 AND size = ?2 AND lo >= ?3 ORDER BY lo",
+            )
+            .map_err(&error)?;
+        let rows = statement
+            .query_map(params![self.store, signed_size, signed_from], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(&error)?;
+        let mut blocks = Vec::new();
+        for row in rows {
+            let lo = row.map_err(&error)?;
+            let lo = u64::try_from(lo).map_err(|_| {
+                Error::Storage(format!(
+                    "{}: negative summary lo {lo}",
+                    self.database.display()
+                ))
+            })?;
+            blocks.push(Block::new(lo, lo + size)?);
+        }
+        Ok(blocks)
     }
 
     fn read_summary(&mut self, block: Block) -> Result<Option<String>> {
@@ -719,7 +771,10 @@ impl StorageTransaction for Transaction<'_> {
 
     fn append_summary(&mut self, block: Block, text: &str) -> Result<()> {
         block.require_summary()?;
-        if self.summary_count(block.size())? != block.lo() / block.size() {
+        let size = block.size();
+        let expected = last_summary_lo(&self.connection, self.database, self.store, size)?
+            .map_or(Some(0), |lo| lo.checked_add(size));
+        if Some(block.lo()) != expected {
             return Err(Error::Storage(
                 "summary append is not at the next slot".into(),
             ));
@@ -730,6 +785,14 @@ impl StorageTransaction for Transaction<'_> {
 
     fn write_summary(&mut self, block: Block, text: &str) -> Result<()> {
         block.require_summary()?;
+        let size = block.size();
+        let high_water = last_summary_lo(&self.connection, self.database, self.store, size)?
+            .map_or(0, |lo| lo / size + 1);
+        if block.lo() / size > high_water {
+            return Err(Error::Storage(
+                "summary write is not at a contiguous slot".into(),
+            ));
+        }
         let store = self.store;
         self.write(|connection| {
             connection

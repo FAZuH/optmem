@@ -733,3 +733,172 @@ fn blank_note_renders_and_wakes_without_renumbering() {
     assert_eq!(memory.len().unwrap(), 4);
     assert!(memory.edit(1, "  ", false).unwrap().memory.text.is_empty());
 }
+
+fn settle_sparse_gap<S: Storage>(store: S) -> OptMem<S> {
+    let memory = OptMem::new(store);
+    for i in 0..8 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    assert_eq!(settle_named(&memory, "summary"), 7);
+    memory
+}
+
+fn gap_pending_and_middle_forget<S: Storage>(store: S) {
+    let memory = settle_sparse_gap(store);
+    let outcome = memory.edit(3, "edited", true).unwrap();
+    assert_eq!(
+        outcome
+            .dropped
+            .iter()
+            .map(|b| format!("#{b}"))
+            .collect::<Vec<_>>(),
+        ["#2-3", "#0-3", "#0-7"]
+    );
+    let due = memory.due_jobs().unwrap();
+    assert_eq!(
+        due.iter().map(|job| job.block).collect::<Vec<_>>(),
+        [block("2-3"), block("0-3"), block("0-7")]
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 3);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("2-3"));
+    assert_eq!(request.remaining, 2);
+
+    let error = memory.forget(block("2-3")).unwrap_err();
+    assert!(matches!(error, Error::Invalid(ref message) if message.contains("No summary at 2-3")));
+    {
+        let mut tx = memory.storage().transaction().unwrap();
+        assert_eq!(tx.summary_count(2).unwrap(), 3);
+        assert_eq!(tx.summary_count(4).unwrap(), 1);
+        assert_eq!(tx.summary_count(8).unwrap(), 0);
+    }
+    let gone = memory.forget(block("0-1")).unwrap();
+    assert_eq!(
+        gone.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        ["0-1", "4-5", "6-7", "4-7"]
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 7);
+}
+
+#[test]
+fn gap_pending_and_middle_forget_in_memory() {
+    gap_pending_and_middle_forget(MemoryStorage::new());
+}
+
+#[test]
+fn gap_pending_and_middle_forget_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    gap_pending_and_middle_forget(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+fn gap_forget_present_after_gap<S: Storage>(store: S) {
+    let memory = settle_sparse_gap(store);
+    memory.edit(3, "edited", true).unwrap();
+    let gone = memory.forget(block("6-7")).unwrap();
+    assert_eq!(
+        gone.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        ["6-7", "4-7"]
+    );
+    {
+        let mut tx = memory.storage().transaction().unwrap();
+        assert_eq!(tx.summary_count(2).unwrap(), 2);
+        assert_eq!(tx.summary_count(4).unwrap(), 0);
+        assert_eq!(tx.summary_count(8).unwrap(), 0);
+    }
+    let gone = memory.forget(block("4-5")).unwrap();
+    assert_eq!(
+        gone.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        ["4-5"]
+    );
+    let error = memory.forget(block("4-5")).unwrap_err();
+    assert!(matches!(error, Error::Invalid(ref message) if message.contains("No summary at 4-5")));
+}
+
+#[test]
+fn gap_forget_present_after_gap_in_memory() {
+    gap_forget_present_after_gap(MemoryStorage::new());
+}
+
+#[test]
+fn gap_forget_present_after_gap_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    gap_forget_present_after_gap(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+fn gap_last_drop_and_submit<S: Storage>(store: S) {
+    let memory = settle_sparse_gap(store);
+    let outcome = memory.edit(7, "last edited", true).unwrap();
+    assert_eq!(
+        outcome
+            .dropped
+            .iter()
+            .map(|b| format!("#{b}"))
+            .collect::<Vec<_>>(),
+        ["#6-7", "#4-7", "#0-7"]
+    );
+    let due = memory.due_jobs().unwrap();
+    assert_eq!(
+        due.iter().map(|job| job.block).collect::<Vec<_>>(),
+        [block("6-7"), block("4-7"), block("0-7")]
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 3);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("6-7"));
+    assert_eq!(request.remaining, 2);
+
+    let version = |block| {
+        memory
+            .current_version(block)
+            .unwrap()
+            .expect("block is due")
+    };
+    assert!(matches!(
+        memory.submit_summary(block("0-7"), &version(block("0-7")), "wrong next"),
+        Err(Error::WrongBlock { requested, next })
+            if requested == block("0-7") && next == block("6-7")
+    ));
+    assert_eq!(
+        memory
+            .submit_summary(block("6-7"), &version(block("6-7")), "rebuilt pair")
+            .unwrap(),
+        SummaryStatus::Saved
+    );
+    assert_eq!(memory.pending_count(None).unwrap(), 2);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("4-7"));
+    assert_eq!(request.remaining, 1);
+    memory
+        .submit_summary(block("4-7"), &version(block("4-7")), "rebuilt half")
+        .unwrap();
+    memory
+        .submit_summary(block("0-7"), &version(block("0-7")), "rebuilt top")
+        .unwrap();
+    assert_eq!(memory.pending_count(None).unwrap(), 0);
+    assert!(memory.next_compression(None).unwrap().is_none());
+}
+
+#[test]
+fn gap_last_drop_and_submit_in_memory() {
+    gap_last_drop_and_submit(MemoryStorage::new());
+}
+
+#[test]
+fn gap_last_drop_and_submit_in_sqlite() {
+    let temp = tempfile::tempdir().unwrap();
+    gap_last_drop_and_submit(SqliteStorage::initialize(temp.path()).unwrap());
+}
+
+#[test]
+fn gap_on_four_notes_reports_one_compression_remaining() {
+    let memory = OptMem::new(MemoryStorage::new());
+    for i in 0..4 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    assert_eq!(settle_named(&memory, "summary"), 3);
+    memory.edit(1, "edited", true).unwrap();
+    assert_eq!(memory.due_jobs().unwrap().len(), 2);
+    assert_eq!(memory.pending_count(None).unwrap(), 2);
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("0-1"));
+    assert_eq!(request.remaining, 1);
+}

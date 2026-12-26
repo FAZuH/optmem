@@ -377,6 +377,13 @@ fn edit_changes_text_lists_covering_summaries_blank_and_drops() {
     assert!(out.contains("fact 0"), "{out}");
     assert!(out.contains("pair 23"), "{out}");
     assert!(!out.contains("all four"), "{out}");
+    let nap = run(temp.path(), &["nap"]);
+    assert!(nap.status.success(), "{}", stderr(&nap));
+    assert!(
+        stdout(&nap).contains("1 compression remains after this one."),
+        "{}",
+        stdout(&nap)
+    );
 
     let memory = open(temp.path());
     assert_eq!(memory.len().unwrap(), 4);
@@ -386,6 +393,21 @@ fn edit_changes_text_lists_covering_summaries_blank_and_drops() {
     let due = memory.due_jobs().unwrap();
     assert!(due.iter().any(|job| job.block.to_string() == "0-1"));
     assert!(due.iter().any(|job| job.block.to_string() == "0-3"));
+
+    let forget_missing = run(temp.path(), &["forget", "0-1"]);
+    assert!(!forget_missing.status.success());
+    assert!(
+        stderr(&forget_missing).contains("No summary at 0-1."),
+        "{}",
+        stderr(&forget_missing)
+    );
+    let forget = run(temp.path(), &["forget", "2-3"]);
+    assert!(forget.status.success(), "{}", stderr(&forget));
+    assert!(
+        stdout(&forget).contains("Forgot 1 summary, from 2-3 up"),
+        "{}",
+        stdout(&forget)
+    );
 
     let missing = run(temp.path(), &["edit", "99", "x"]);
     assert!(!missing.status.success());

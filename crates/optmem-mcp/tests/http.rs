@@ -539,6 +539,7 @@ async fn edit_route_is_admin_only_reports_and_drops_summaries() {
         ])
     );
     assert_eq!(body["dropped"], json!(["#0-1", "#0-3"]));
+    assert_eq!(body["compression_pending"], 2);
     let view = plain(&server, "GET", "/view/edits?lines=3", Some(TOKEN), "").await;
     assert_eq!(view.status, 200);
     assert!(view.body.contains("changed again"), "{view:?}");
@@ -575,6 +576,99 @@ async fn edit_route_is_admin_only_reports_and_drops_summaries() {
             .any(|entry| entry["memory"]["text"] == "fact 2"),
         "{entries:?}"
     );
+}
+
+#[tokio::test]
+async fn edit_drop_reports_pending_count_for_sparse_gaps() {
+    let server = start_with_roles(&[]).await;
+    for (store, edit_id, expected_dropped, expected_blocks) in [
+        (
+            "gap8",
+            3,
+            json!(["#2-3", "#0-3", "#0-7"]),
+            vec!["#2-3", "#0-3", "#0-7"],
+        ),
+        (
+            "gap8last",
+            7,
+            json!(["#6-7", "#4-7", "#0-7"]),
+            vec!["#6-7", "#4-7", "#0-7"],
+        ),
+    ] {
+        for i in 0..8 {
+            let note = plain(
+                &server,
+                "POST",
+                &format!("/note/{store}"),
+                Some(ADMIN_TOKEN),
+                &format!(r#"{{"text":"fact {i}"}}"#),
+            )
+            .await;
+            assert_eq!(note.status, 201);
+        }
+        loop {
+            let due = plain(
+                &server,
+                "GET",
+                &format!("/due/{store}"),
+                Some(SUMMARIZER_TOKEN),
+                "",
+            )
+            .await;
+            assert_eq!(due.status, 200);
+            let jobs = due.json()["jobs"].as_array().unwrap().clone();
+            if jobs.is_empty() {
+                break;
+            }
+            let job = &jobs[0];
+            let saved = plain(
+                &server,
+                "POST",
+                &format!("/summary/{store}"),
+                Some(SUMMARIZER_TOKEN),
+                &json!({
+                    "block": job["block"],
+                    "version": job["version"],
+                    "text": format!("summary {}", job["block"])
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(saved.status, 200, "{store}: {saved:?}");
+        }
+        let edited = plain(
+            &server,
+            "POST",
+            &format!("/edit/{store}"),
+            Some(ADMIN_TOKEN),
+            &json!({"id": edit_id, "text": "edited", "drop_summaries": true}).to_string(),
+        )
+        .await;
+        assert_eq!(edited.status, 200, "{store}: {edited:?}");
+        let body = edited.json();
+        assert_eq!(body["dropped"], expected_dropped, "{store}: {body}");
+        assert_eq!(body["compression_pending"], 3, "{store}: {body}");
+        let due = plain(
+            &server,
+            "GET",
+            &format!("/due/{store}"),
+            Some(SUMMARIZER_TOKEN),
+            "",
+        )
+        .await;
+        assert_eq!(due.status, 200);
+        let blocks: Vec<String> = due.json()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["block"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(blocks, expected_blocks, "{store}");
+        assert_eq!(
+            blocks.len() as u64,
+            body["compression_pending"].as_u64().unwrap()
+        );
+    }
 }
 
 #[tokio::test]

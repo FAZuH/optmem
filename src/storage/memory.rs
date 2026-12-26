@@ -141,8 +141,18 @@ impl StorageTransaction for Transaction<'_> {
             .state
             .summaries
             .get(&size)
-            .and_then(|level| level.keys().next_back())
-            .map_or(0, |lo| lo / size + 1))
+            .map_or(0, |level| level.len() as u64))
+    }
+    fn summaries_from(&mut self, size: u64, from: u64) -> Result<Vec<Block>> {
+        check_level(size)?;
+        let Some(level) = self.state.summaries.get(&size) else {
+            return Ok(Vec::new());
+        };
+        let mut blocks = Vec::new();
+        for (&lo, _) in level.range(from..) {
+            blocks.push(Block::new(lo, lo + size)?);
+        }
+        Ok(blocks)
     }
     fn read_summary(&mut self, block: Block) -> Result<Option<String>> {
         block.require_summary()?;
@@ -162,12 +172,19 @@ impl StorageTransaction for Transaction<'_> {
     }
     fn append_summary(&mut self, block: Block, text: &str) -> Result<()> {
         block.require_summary()?;
-        if self.summary_count(block.size())? != block.lo() / block.size() {
+        let size = block.size();
+        let last = self
+            .state
+            .summaries
+            .get(&size)
+            .and_then(|level| level.keys().next_back())
+            .copied();
+        let expected = last.map_or(Some(0), |lo| lo.checked_add(size));
+        if Some(block.lo()) != expected {
             return Err(Error::Storage(
                 "summary append is not at the next slot".into(),
             ));
         }
-        let size = block.size();
         let lo = block.lo();
         let previous = self
             .state
@@ -182,7 +199,13 @@ impl StorageTransaction for Transaction<'_> {
         block.require_summary()?;
         let size = block.size();
         let lo = block.lo();
-        if lo / size > self.summary_count(size)? {
+        let high_water = self
+            .state
+            .summaries
+            .get(&size)
+            .and_then(|level| level.keys().next_back())
+            .map_or(0, |last| last / size + 1);
+        if lo / size > high_water {
             return Err(Error::Storage(
                 "summary write is not at a contiguous slot".into(),
             ));

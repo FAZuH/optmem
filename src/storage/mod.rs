@@ -36,7 +36,10 @@ pub trait StorageTransaction {
     fn append_entries(&mut self, entries: &[NewMemory]) -> Result<u64>;
     /// Overwrite the text of an existing note in place, keeping its id and date.
     fn update_entry_text(&mut self, id: u64, text: &str) -> Result<()>;
+    /// Number of summary records present at `size`, including corrupt ones.
     fn summary_count(&mut self, size: u64) -> Result<u64>;
+    /// Blocks of records present at `size` with `lo >= from`, in block order.
+    fn summaries_from(&mut self, size: u64, from: u64) -> Result<Vec<Block>>;
     fn read_summary(&mut self, block: Block) -> Result<Option<String>>;
     /// Append only at the level's next slot; reject attempts to overwrite or skip.
     fn append_summary(&mut self, block: Block, text: &str) -> Result<()>;

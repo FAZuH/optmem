@@ -309,32 +309,31 @@ impl<S: Storage> OptMem<S> {
         Ok(SummaryStatus::Saved)
     }
 
-    /// Drop this level's suffix and all ancestor suffixes together. The raw log is
-    /// untouched.
+    /// Drop existing summaries from `block` onward at its level, and existing
+    /// ancestor summaries covering it onward. The raw log is untouched.
     pub fn forget(&self, block: Block) -> Result<Vec<Block>> {
         block.require_summary()?;
         let mut tx = self.storage.transaction()?;
         self.transaction_config(&mut *tx)?;
         let count = tx.entry_count()?;
+        if !summary_present(&mut *tx, block)? {
+            return Err(Error::Invalid(format!("No summary at {block}.")));
+        }
         let mut levels = Vec::new();
         let mut gone = Vec::new();
         let mut size = block.size();
         while size <= count {
             let keep = block.lo() / size;
-            let have = tx.summary_count(size)?;
-            if have > keep {
-                for i in keep..have {
-                    gone.push(Block::new(i * size, (i + 1) * size)?);
-                }
+            let from = keep * size;
+            let present = tx.summaries_from(size, from)?;
+            if !present.is_empty() {
+                gone.extend(present);
                 levels.push((size, keep));
             }
             let Some(next) = size.checked_mul(2) else {
                 break;
             };
             size = next;
-        }
-        if gone.is_empty() {
-            return Err(Error::Invalid(format!("No summary at {block}.")));
         }
         for (size, keep) in levels.into_iter().rev() {
             tx.truncate_summaries(size, keep)?;
@@ -554,6 +553,14 @@ fn view(tx: &mut dyn StorageTransaction, block: Block) -> Result<MemoryView> {
             block,
             text: tx.read_summary(block)?,
         })
+    }
+}
+
+fn summary_present(tx: &mut dyn StorageTransaction, block: Block) -> Result<bool> {
+    match tx.read_summary(block) {
+        Ok(Some(_)) | Err(Error::CorruptSummary { .. }) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
