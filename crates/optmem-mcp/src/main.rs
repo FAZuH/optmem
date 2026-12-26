@@ -1,16 +1,44 @@
-use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 
-use clap::Parser;
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use clap::{Parser, ValueEnum};
 use optmem::{Error, OptMem, settings::AppSettings, storage::FileStorage};
 use optmem_agent::{MemoryTools, ToolPolicy};
 use optmem_mcp::OptMemServer;
-use rmcp::{ServiceExt, transport::stdio};
+use rmcp::{
+    ServiceExt,
+    transport::{
+        stdio,
+        streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        },
+    },
+};
+use tokio::net::TcpListener;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Transport {
+    Stdio,
+    Http,
+}
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "OptMem MCP server over stdio; stdout is reserved for the protocol"
-)]
+#[command(version, about = "OptMem MCP server over stdio or Streamable HTTP")]
 struct Cli {
     /// User config file; defaults to $XDG_CONFIG_HOME/optmem/config.toml
     #[arg(long = "config", env = "OPTMEM_CONFIG")]
@@ -30,6 +58,19 @@ struct Cli {
     /// Expose the summary-repair tool (never deletes original memories)
     #[arg(long)]
     allow_forget: bool,
+    /// stdio for a client that spawns this process, http for network clients
+    #[arg(long, value_enum, default_value = "stdio")]
+    transport: Transport,
+    /// Address for --transport http; bind the Tailscale address to stay off other interfaces
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    bind: SocketAddr,
+    /// Extra Host header value the HTTP transport accepts, e.g. a MagicDNS name (repeatable)
+    #[arg(long = "allowed-host")]
+    allowed_hosts: Vec<String>,
+    /// Bearer token file for --transport http; at least 16 bytes, closed to other users.
+    /// Required unless --bind is a loopback address
+    #[arg(long, env = "OPTMEM_MCP_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -58,7 +99,19 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = AppSettings::load(cli.config_file)?;
+    match cli.transport {
+        Transport::Stdio => serve_stdio(open_memory(&cli)?).await,
+        Transport::Http => {
+            // Refuse an unsafe setup before --init touches the store or config.
+            let token = http_token(&cli)?;
+            let tools = open_memory(&cli)?;
+            serve_http(cli, tools, token).await
+        }
+    }
+}
+
+fn open_memory(cli: &Cli) -> Result<MemoryTools<FileStorage>, Box<dyn std::error::Error>> {
+    let settings = AppSettings::load(cli.config_file.clone())?;
     let path = settings.storage_dir(cli.memory_dir.as_deref())?;
     let storage = if cli.init {
         FileStorage::initialize(&path)?
@@ -85,12 +138,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             allow_forget: cli.allow_forget,
         }
     };
-    let tools = MemoryTools::new(memory)
+    Ok(MemoryTools::new(memory)
         .with_policy(policy)
         .with_caller_managed_lifecycle()
-        .with_instruction_path(instruction_path);
-    let server = OptMemServer::new(tools);
-    let service = server.serve(stdio()).await?;
+        .with_instruction_path(instruction_path))
+}
+
+async fn serve_stdio(tools: MemoryTools<FileStorage>) -> Result<(), Box<dyn std::error::Error>> {
+    let service = OptMemServer::new(tools).serve(stdio()).await?;
     let cancellation = service.cancellation_token();
     tokio::select! {
         result = service.waiting() => { result?; },
@@ -100,4 +155,128 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
     }
     Ok(())
+}
+
+async fn serve_http(
+    cli: Cli,
+    tools: MemoryTools<FileStorage>,
+    token: Option<Arc<str>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind(cli.bind).await?;
+    // --bind may ask for port 0; accept Host headers for the port actually bound.
+    let address = listener.local_addr()?;
+    let port = address.port();
+    let mut hosts = vec![
+        address.to_string(),
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+    ];
+    hosts.extend(cli.allowed_hosts.iter().cloned());
+    let config = StreamableHttpServerConfig::default().with_allowed_hosts(hosts);
+    // Open client streams never finish by themselves, so shutdown has to end them.
+    let shutdown = config.cancellation_token.clone();
+    let service = StreamableHttpService::new(
+        move || Ok(OptMemServer::new(tools.clone())),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    let auth_required = token.is_some();
+    let auth = AuthState { token };
+    let app = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .fallback_service(service)
+        .layer(middleware::from_fn_with_state(auth.clone(), require_bearer))
+        .with_state(auth);
+
+    eprintln!(
+        "optmem-mcp: serving http://{}/mcp (bearer token {})",
+        address,
+        if auth_required {
+            "required"
+        } else {
+            "not configured"
+        }
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            shutdown.cancel();
+        })
+        .await?;
+    Ok(())
+}
+
+fn http_token(cli: &Cli) -> Result<Option<Arc<str>>, Box<dyn std::error::Error>> {
+    match &cli.token_file {
+        Some(path) => load_token(path).map(Some),
+        None if cli.bind.ip().is_loopback() => Ok(None),
+        None => Err(format!(
+            "refusing to serve on {} without --token-file; only a loopback address may go without one",
+            cli.bind
+        )
+        .into()),
+    }
+}
+
+fn load_token(path: &Path) -> Result<Arc<str>, Box<dyn std::error::Error>> {
+    let unreadable = |error| format!("cannot read token file {}: {error}", path.display());
+    let mut file = File::open(path).map_err(unreadable)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().map_err(unreadable)?.permissions().mode();
+        if mode & 0o007 != 0 {
+            return Err(format!(
+                "token file {} is open to other users (mode {:03o}); run chmod o-rwx on it",
+                path.display(),
+                mode & 0o777
+            )
+            .into());
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).map_err(unreadable)?;
+    let token = raw.trim();
+    if token.len() < 16 {
+        let problem = if token.is_empty() {
+            "is empty"
+        } else {
+            "holds a token shorter than 16 bytes"
+        };
+        return Err(format!(
+            "token file {} {problem}; generate one with openssl rand -hex 32",
+            path.display()
+        )
+        .into());
+    }
+    Ok(Arc::from(token))
+}
+
+#[derive(Clone)]
+struct AuthState {
+    token: Option<Arc<str>>,
+}
+
+async fn require_bearer(State(state): State<AuthState>, request: Request, next: Next) -> Response {
+    if request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    if let Some(expected) = &state.token {
+        let presented = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if !presented.is_some_and(|given| constant_time_eq(given.as_bytes(), expected.as_bytes())) {
+            return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
+        }
+    }
+    next.run(request).await
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }

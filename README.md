@@ -293,12 +293,13 @@ that manage that loop themselves, including the MCP server below.
 
 ## MCP Server
 
-`optmem-mcp` is a standalone stdio server, plus a reusable `OptMemServer<S>` for
-embedding with any storage backend. It uses rmcp for initialization, discovery,
-tool calls, protocol negotiation, and transport. Storage calls run on blocking
-workers, not the async event loop. Stdout contains only protocol messages;
-startup errors go to stderr. No model API key, Python runtime, or HTTP port is
-needed. The MCP client starts and owns the process.
+`optmem-mcp` is a standalone server over stdio or Streamable HTTP, plus a reusable
+`OptMemServer<S>` for embedding with any storage backend. It uses rmcp for
+initialization, discovery, tool calls, protocol negotiation, and transport.
+Storage calls run on blocking workers, not the async event loop. Stdout contains
+only protocol messages; startup errors go to stderr. No model API key or Python
+runtime is needed. Over stdio, the default, the MCP client starts and owns the
+process and no port is opened.
 
 Install from the repository:
 
@@ -364,6 +365,64 @@ operator. In-process harness adapters can later automate this loop after their
 tool-turn hooks capture the main agent's full context. No background compression
 or server-side summarizer is enabled by this server.
 
+### Remote over HTTP
+
+`--transport http` serves the same tools over MCP Streamable HTTP at `/mcp`, so a
+client on another machine starts no process. The server speaks plain HTTP. TLS
+belongs to a reverse proxy in front of it; without one, use it only over loopback
+or an already encrypted network such as a VPN or Tailscale, because the token and
+memories are otherwise sent in clear text.
+
+```sh
+mkdir -p ~/.config/optmem
+(umask 077; openssl rand -hex 32 > ~/.config/optmem/mcp-token)
+optmem-mcp --transport http --bind "$(tailscale ip -4):8787" \
+  --allowed-host memory-host:8787 \
+  --token-file ~/.config/optmem/mcp-token
+```
+
+- `--bind` is the listen address, `127.0.0.1:8787` by default. A Tailscale
+  address keeps the port off LAN and public interfaces.
+- `--allowed-host` adds an accepted `Host` header, such as the name clients or a
+  reverse proxy use. The bind address, `localhost` and `127.0.0.1`, each with the
+  bound port, are accepted already.
+- `--token-file` (or `OPTMEM_MCP_TOKEN_FILE`) requires
+  `Authorization: Bearer <token>` on every request except `GET /healthz`.
+  Surrounding whitespace in the file is ignored.
+
+The server refuses to start, before `--init` touches the store or config, when:
+
+- `--bind` is not a loopback address (`127.0.0.0/8` or `::1`) and there is no
+  `--token-file`. This includes `0.0.0.0`, `::`, LAN and Tailscale addresses.
+- The token file cannot be read.
+- The token file is empty or holds only whitespace.
+- The token is shorter than 16 bytes.
+- On Unix, the token file grants any permission to other users
+  (`mode & 0o007 != 0`, for example `0644`). Group access is allowed (`0640`).
+  Permissions are not checked on other systems.
+
+A request without the right token gets `401`; one with an unlisted `Host` gets
+`403`. On a loopback address without `--token-file`, every local user and process
+that can reach the port has full access. A reverse proxy on the same host counts
+as local, so keep `--token-file` when a proxy exposes the server.
+
+Sessions are in-memory. A restart drops them and the client initializes again;
+the memory on disk is unaffected.
+
+Client configuration (the surrounding format is client-specific):
+
+```json
+{
+  "mcpServers": {
+    "optmem": {
+      "type": "http",
+      "url": "http://memory-host:8787/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
 ## Verification
 
 ```sh
@@ -381,7 +440,9 @@ Settings tests cover XDG paths, plain PATH-based commands, user-config precedenc
 byte limits shared by both binaries, atomic edits, and legacy identity adoption.
 MCP tests use a real rmcp client over duplex streams and launch the actual stdio
 binary to verify initialization, shared handlers, restart persistence, permissions,
-protocol errors, and shutdown on client disconnect.
+protocol errors, and shutdown on client disconnect. HTTP tests launch the binary on
+loopback and check bearer and `Host` rejection, startup refusals, notes through a
+real client, and shutdown while a client is connected.
 Optional differential tests check the original implementation's cover math and
 read/write interoperability:
 
