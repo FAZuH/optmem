@@ -183,32 +183,66 @@ impl<S: Storage> OptMem<S> {
         next_request(&mut *tx, count, &config)
     }
 
-    /// A block may only be submitted at the next pending position. Resubmitting
-    /// an already settled block is harmless and never overwrites its summary.
-    pub fn submit_summary(&self, block: Block, text: &str) -> Result<SummaryStatus> {
+    /// All blocks whose summary is missing, blank or corrupt and whose sources
+    /// exist, in build order (small size first, then lo).
+    pub fn due_jobs(&self) -> Result<Vec<DueJob>> {
+        let mut tx = self.storage.transaction()?;
+        let config = self.transaction_config(&mut *tx)?;
+        let count = tx.entry_count()?;
+        scan_due(&mut *tx, count, &config, false)
+    }
+
+    /// The version a due block would be submitted with, or `None` when the
+    /// block already has a settled summary or is not due.
+    pub fn current_version(&self, block: Block) -> Result<Option<String>> {
+        block.require_summary()?;
+        let mut tx = self.storage.transaction()?;
+        self.transaction_config(&mut *tx)?;
+        let count = tx.entry_count()?;
+        if read_valid_summary(&mut *tx, block)?.is_some() {
+            return Ok(None);
+        }
+        let Some(sources) = sources_for_block(&mut *tx, block, count)? else {
+            return Ok(None);
+        };
+        Ok(Some(version_for(block, &sources)))
+    }
+
+    /// A block may only be submitted when it is the next due job and its version
+    /// matches the sources inside this transaction. Resubmitting an already
+    /// settled block is harmless and never overwrites its summary.
+    pub fn submit_summary(&self, block: Block, version: &str, text: &str) -> Result<SummaryStatus> {
         block.require_summary()?;
         let mut tx = self.storage.transaction()?;
         let config = self.transaction_config(&mut *tx)?;
         let count = tx.entry_count()?;
-        let Some(next) = next_pending(&mut *tx, count)? else {
-            return Ok(SummaryStatus::NothingPending);
+        let text = check_text(text, config.entry_chars)?;
+        if read_valid_summary(&mut *tx, block)?.is_some() {
+            return Ok(SummaryStatus::AlreadySettled);
+        }
+        if block.hi() > count {
+            return Err(Error::Invalid(format!(
+                "Block #{block} is not due: it is outside the memory."
+            )));
+        }
+        let Some(job) = scan_due(&mut *tx, count, &config, true)?.into_iter().next() else {
+            return Err(Error::Invalid(format!(
+                "Block #{block} is not due: nothing is waiting for a summary."
+            )));
         };
-        if block != next {
-            if tx.read_summary(block)?.is_some() {
-                return Ok(SummaryStatus::AlreadySettled);
-            }
+        if job.block != block {
             return Err(Error::WrongBlock {
                 requested: block,
-                next,
+                next: job.block,
             });
         }
-        let text = check_text(text, config.entry_chars)?;
-        // Verify the source halves before accepting a large summary, even if a
-        // caller submits without first asking for its compression request.
-        if block.size() > RAW_MAX {
-            compression_sources(&mut *tx, block)?;
+        if job.version != version {
+            return Err(Error::StaleVersion {
+                block,
+                next: job.block,
+            });
         }
-        tx.append_summary(block, &text)?;
+        tx.write_summary(block, &text)?;
         tx.commit()?;
         Ok(SummaryStatus::Saved)
     }
@@ -266,26 +300,14 @@ impl<S: Storage> OptMem<S> {
 
     /// Render a bounded page as of a fixed entry count. Pass the returned snapshot
     /// when reading subsequent pages, so notes arriving between pages cannot shift it.
+    /// Missing summaries expand to the notes underneath, so wake is always ready.
     pub fn wake(&self, part: usize, snapshot: Option<u64>) -> Result<Wake> {
         let mut tx = self.storage.transaction()?;
         let config = self.transaction_config(&mut *tx)?;
         let count = snapshot_count(&mut *tx, snapshot)?;
         let mut entries = Vec::new();
         for block in cover(count, config.wake_lines)? {
-            let entry = view(&mut *tx, block)?;
-            if matches!(&entry, MemoryView::Summary { text: None, .. }) {
-                let request = next_request(&mut *tx, count, &config)?.ok_or_else(|| {
-                    Error::CorruptSummary {
-                        block,
-                        reason: "missing despite a complete summary level".into(),
-                    }
-                })?;
-                return Ok(Wake::NeedsCompression {
-                    missing: block,
-                    request,
-                });
-            }
-            entries.push(entry);
+            entries.extend(expand_view(&mut *tx, block)?);
         }
         let pages = paginate(entries, &config);
         if part == 0 || part > pages.len() {
@@ -310,9 +332,9 @@ impl<S: Storage> OptMem<S> {
 
     /// Render the bounded memory view as one line per selected note or summary,
     /// at most `max_lines` lines, without compression prompts or clock text. A
-    /// missing summary appears as an empty summary rather than a prompt. Small
-    /// budgets cut the finest-tile view at a line boundary instead of failing.
-    /// The result is byte-identical until a note or summary changes.
+    /// summary that is missing, blank or corrupt expands into the notes below it.
+    /// Small budgets cut the finest-tile view at a line boundary instead of
+    /// failing. The result is byte-identical until a note or summary changes.
     pub fn view(&self, max_lines: Option<usize>) -> Result<String> {
         let mut tx = self.storage.transaction()?;
         let config = self.transaction_config(&mut *tx)?;
@@ -322,11 +344,14 @@ impl<S: Storage> OptMem<S> {
             return Ok(String::new());
         }
         // `cover` needs at least one block per set bit of `count`; render that
-        // finest minimal cover and cut it to the requested line count.
+        // finest minimal cover, expand missing summaries, then cut at the limit.
         let budget = limit.max(count.count_ones() as usize);
+        let mut entries = Vec::new();
+        for block in cover(count, budget)? {
+            entries.extend(expand_view(&mut *tx, block)?);
+        }
         let mut body = String::new();
-        for block in cover(count, budget)?.into_iter().take(limit) {
-            let entry = view(&mut *tx, block)?;
+        for entry in entries.iter().take(limit) {
             body.push_str(&entry.to_string());
             body.push('\n');
         }
@@ -432,21 +457,6 @@ fn snapshot_count(tx: &mut dyn StorageTransaction, snapshot: Option<u64>) -> Res
     Ok(snapshot)
 }
 
-fn next_pending(tx: &mut dyn StorageTransaction, count: u64) -> Result<Option<Block>> {
-    let mut size = 2;
-    while size <= count {
-        let have = tx.summary_count(size)?;
-        if have < count / size {
-            return Ok(Some(Block::new(have * size, (have + 1) * size)?));
-        }
-        let Some(next) = size.checked_mul(2) else {
-            break;
-        };
-        size = next;
-    }
-    Ok(None)
-}
-
 fn pending_count(tx: &mut dyn StorageTransaction, count: u64) -> Result<u64> {
     let mut total = 0;
     let mut size = 2;
@@ -473,30 +483,134 @@ fn view(tx: &mut dyn StorageTransaction, block: Block) -> Result<MemoryView> {
     }
 }
 
-fn compression_sources(tx: &mut dyn StorageTransaction, block: Block) -> Result<Vec<MemoryView>> {
-    if block.size() <= RAW_MAX {
-        return Ok(tx
-            .read_entries(block.lo(), block.hi())?
-            .into_iter()
-            .map(MemoryView::Raw)
-            .collect());
+fn read_valid_summary(tx: &mut dyn StorageTransaction, block: Block) -> Result<Option<String>> {
+    match tx.read_summary(block) {
+        Ok(Some(text)) if !text.trim().is_empty() => Ok(Some(text)),
+        Ok(_) | Err(Error::CorruptSummary { .. }) => Ok(None),
+        Err(error) => Err(error),
     }
-    block
-        .halves()?
-        .into_iter()
-        .map(|half| {
-            let text = tx
-                .read_summary(half)?
-                .ok_or_else(|| Error::CorruptSummary {
-                    block: half,
-                    reason: "blank or missing".into(),
-                })?;
-            Ok(MemoryView::Summary {
-                block: half,
-                text: Some(text),
-            })
-        })
-        .collect()
+}
+
+fn expand_view(tx: &mut dyn StorageTransaction, block: Block) -> Result<Vec<MemoryView>> {
+    if block.is_raw() {
+        return Ok(vec![MemoryView::Raw(
+            tx.read_entries(block.lo(), block.hi())?.remove(0),
+        )]);
+    }
+    if let Some(text) = read_valid_summary(tx, block)? {
+        return Ok(vec![MemoryView::Summary {
+            block,
+            text: Some(text),
+        }]);
+    }
+    let mut out = Vec::new();
+    for half in block.halves()? {
+        out.extend(expand_view(tx, half)?);
+    }
+    Ok(out)
+}
+
+fn sources_for_block(
+    tx: &mut dyn StorageTransaction,
+    block: Block,
+    count: u64,
+) -> Result<Option<Vec<MemoryView>>> {
+    if block.is_raw() || block.hi() > count {
+        return Ok(None);
+    }
+    if block.size() <= RAW_MAX {
+        return Ok(Some(
+            tx.read_entries(block.lo(), block.hi())?
+                .into_iter()
+                .map(MemoryView::Raw)
+                .collect(),
+        ));
+    }
+    let mut sources = Vec::new();
+    for half in block.halves()? {
+        let Some(text) = read_valid_summary(tx, half)? else {
+            return Ok(None);
+        };
+        sources.push(MemoryView::Summary {
+            block: half,
+            text: Some(text),
+        });
+    }
+    Ok(Some(sources))
+}
+
+fn scan_due(
+    tx: &mut dyn StorageTransaction,
+    count: u64,
+    config: &Config,
+    first_only: bool,
+) -> Result<Vec<DueJob>> {
+    let mut jobs = Vec::new();
+    let mut size = 2;
+    while size <= count {
+        let mut lo = 0;
+        while lo + size <= count {
+            let block = Block::new(lo, lo + size)?;
+            if read_valid_summary(tx, block)?.is_none()
+                && let Some(sources) = sources_for_block(tx, block, count)?
+            {
+                let job = DueJob {
+                    block,
+                    max_bytes: config.entry_chars,
+                    version: version_for(block, &sources),
+                    sources,
+                };
+                jobs.push(job);
+                if first_only {
+                    return Ok(jobs);
+                }
+            }
+            lo += size;
+        }
+        let Some(next) = size.checked_mul(2) else {
+            break;
+        };
+        size = next;
+    }
+    Ok(jobs)
+}
+
+fn version_for(block: Block, sources: &[MemoryView]) -> String {
+    let mut hash = FNV_OFFSET;
+    feed(&mut hash, block.to_string().as_bytes());
+    for source in sources {
+        match source {
+            MemoryView::Raw(memory) => {
+                feed(&mut hash, b"raw");
+                feed(&mut hash, &memory.id.to_le_bytes());
+                feed(&mut hash, memory.date.to_string().as_bytes());
+                feed(&mut hash, memory.text.as_bytes());
+            }
+            MemoryView::Summary { block, text } => {
+                feed(&mut hash, b"summary");
+                feed(&mut hash, block.to_string().as_bytes());
+                feed(&mut hash, text.as_deref().unwrap_or("").as_bytes());
+            }
+        }
+    }
+    format!("{hash:016x}")
+}
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+fn feed(hash: &mut u64, bytes: &[u8]) {
+    for byte in (bytes.len() as u64).to_le_bytes() {
+        mix(hash, byte);
+    }
+    for &byte in bytes {
+        mix(hash, byte);
+    }
+}
+
+fn mix(hash: &mut u64, byte: u8) {
+    *hash ^= u64::from(byte);
+    *hash = hash.wrapping_mul(FNV_PRIME);
 }
 
 fn next_request(
@@ -504,14 +618,15 @@ fn next_request(
     count: u64,
     config: &Config,
 ) -> Result<Option<CompressionRequest>> {
-    let Some(block) = next_pending(tx, count)? else {
+    let Some(job) = scan_due(tx, count, config, true)?.into_iter().next() else {
         return Ok(None);
     };
     Ok(Some(CompressionRequest {
-        block,
-        sources: compression_sources(tx, block)?,
-        max_bytes: config.entry_chars,
-        remaining: pending_count(tx, count)? - 1,
+        block: job.block,
+        sources: job.sources,
+        max_bytes: job.max_bytes,
+        remaining: pending_count(tx, count)?.saturating_sub(1),
+        version: job.version,
     }))
 }
 

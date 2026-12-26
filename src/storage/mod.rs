@@ -37,6 +37,9 @@ pub trait StorageTransaction {
     fn read_summary(&mut self, block: Block) -> Result<Option<String>>;
     /// Append only at the level's next slot; reject attempts to overwrite or skip.
     fn append_summary(&mut self, block: Block, text: &str) -> Result<()>;
+    /// Write a summary at `block`, filling its next slot or replacing a corrupt record.
+    /// The engine validates that no settled summary is overwritten.
+    fn write_summary(&mut self, block: Block, text: &str) -> Result<()>;
     /// Remove a suffix of one level, leaving at most `keep` records.
     fn truncate_summaries(&mut self, size: u64, keep: u64) -> Result<()>;
     fn read_config(&mut self) -> Result<ConfigOverrides>;

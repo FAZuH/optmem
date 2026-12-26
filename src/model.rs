@@ -270,6 +270,15 @@ pub struct CompressionRequest {
     pub sources: Vec<MemoryView>,
     pub max_bytes: usize,
     pub remaining: u64,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DueJob {
+    pub block: Block,
+    pub sources: Vec<MemoryView>,
+    pub max_bytes: usize,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

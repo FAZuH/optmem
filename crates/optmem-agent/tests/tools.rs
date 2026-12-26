@@ -120,9 +120,14 @@ fn recall_and_zoom_return_navigable_structured_data() {
         json!({"kind": "summary", "block": "0-1", "text": null})
     );
     validate_result(&tools.tool_definitions()[2], &unbuilt);
+    let version = tools
+        .memory()
+        .current_version("0-1".parse().unwrap())
+        .unwrap()
+        .unwrap();
     tools
         .memory()
-        .submit_summary("0-1".parse().unwrap(), "the first pair")
+        .submit_summary("0-1".parse().unwrap(), &version, "the first pair")
         .unwrap();
     let settled = call(&tools, "memory_zoom", json!({"block": "0-3"}));
     assert_eq!(
@@ -262,7 +267,7 @@ fn forget_is_opt_in_invalidates_summaries_and_preserves_originals() {
     while let Some(request) = tools.memory().next_compression(None).unwrap() {
         tools
             .memory()
-            .submit_summary(request.block, "settled")
+            .submit_summary(request.block, &request.version, "settled")
             .unwrap();
     }
     let originals = tools.memory().recall(".").unwrap();
@@ -422,10 +427,18 @@ fn caller_managed_lifecycle_supports_wake_and_summary_submission() {
         .memory()
         .configure(&[(optmem::ConfigKey::WakeLines, Some(2))])
         .unwrap();
-    let blocked = call(&tools, "memory_wake", json!({}));
-    assert_eq!(data(&blocked)["result"]["state"], "needs_compression");
-    assert_eq!(data(&blocked)["result"]["request"]["block"], "0-1");
-    validate_result(wake_tool, &blocked);
+    let ready = call(&tools, "memory_wake", json!({}));
+    assert_eq!(data(&ready)["result"]["state"], "ready");
+    assert_eq!(
+        data(&ready)["result"]["entries"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(
+        data(&ready)["result"]["entries"][0]["memory"]["text"],
+        "fact 0"
+    );
+    assert_eq!(data(&ready)["result"]["next_compression"]["block"], "0-1");
+    validate_result(wake_tool, &ready);
     let task = call(&tools, "memory_nap", json!({}));
     assert_eq!(
         data(&task)["result"]["next_compression"]["sources"]
@@ -436,10 +449,15 @@ fn caller_managed_lifecycle_supports_wake_and_summary_submission() {
     );
     validate_result(nap_tool, &task);
     for block in ["0-1", "2-3", "0-3"] {
+        let next = call(&tools, "memory_nap", json!({}));
+        let version = data(&next)["result"]["next_compression"]["version"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let result = call(
             &tools,
             "memory_nap",
-            json!({"block": block, "text": "faithful summary"}),
+            json!({"block": block, "text": "faithful summary", "version": version}),
         );
         assert_eq!(data(&result)["result"]["submission"], "saved");
         validate_result(nap_tool, &result);
@@ -457,6 +475,8 @@ fn lifecycle_calls_reject_partial_submissions_and_read_only_writes() {
     for args in [
         json!({"block": "0-1"}),
         json!({"text": "partial"}),
+        json!({"block": "0-1", "text": "ok"}),
+        json!({"version": "v"}),
         json!({"block": "0-1", "text": "ok", "identity": "other"}),
     ] {
         assert!(tools.call_tool(request("memory_nap", args), day()).is_err());
@@ -468,10 +488,15 @@ fn lifecycle_calls_reject_partial_submissions_and_read_only_writes() {
         .unwrap();
     tools.memory().note(day(), "one").unwrap();
     tools.memory().note(day(), "two").unwrap();
+    let version = tools
+        .memory()
+        .current_version("0-1".parse().unwrap())
+        .unwrap()
+        .unwrap();
     let invalid = call(
         &tools,
         "memory_nap",
-        json!({"block": "0-1", "text": "ã".repeat(150)}),
+        json!({"block": "0-1", "text": "ã".repeat(150), "version": version}),
     );
     assert_eq!(invalid.is_error, Some(true));
     validate_result(&nap_tool, &invalid);
@@ -481,7 +506,7 @@ fn lifecycle_calls_reject_partial_submissions_and_read_only_writes() {
     let refused = call(
         &read_only,
         "memory_nap",
-        json!({"block": "0-1", "text": "unauthorized"}),
+        json!({"block": "0-1", "text": "unauthorized", "version": "v"}),
     );
     assert_eq!(data(&refused)["error"]["code"], "permission_denied");
     validate_result(&nap_tool, &refused);
@@ -497,7 +522,7 @@ fn lifecycle_wake_pagination_has_a_fixed_snapshot_and_explicit_terminator() {
     while let Some(request) = tools.memory().next_compression(None).unwrap() {
         tools
             .memory()
-            .submit_summary(request.block, "settled")
+            .submit_summary(request.block, &request.version, "settled")
             .unwrap();
     }
     tools

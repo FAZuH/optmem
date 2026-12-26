@@ -733,7 +733,7 @@ async fn http_named_store_uses_its_own_stored_config_without_user_config() {
 
 #[tokio::test]
 async fn plain_recall_and_view_match_tool_semantics_and_etag() {
-    let server = start_with_token(&[]).await;
+    let server = start_with_roles(&[]).await;
     for text in ["Alpha café", "Beta plan"] {
         let answer = plain(
             &server,
@@ -813,6 +813,24 @@ async fn plain_recall_and_view_match_tool_semantics_and_etag() {
     )
     .await;
     assert_eq!(added.status, 201);
+    let due = plain(&server, "GET", "/due/notes", Some(SUMMARIZER_TOKEN), "").await;
+    assert_eq!(due.status, 200);
+    let job = due.json()["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["block"] == "#0-1")
+        .unwrap()
+        .clone();
+    let saved = plain(
+        &server,
+        "POST",
+        "/summary/notes",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-1", "version": job["version"], "text": "both facts"}).to_string(),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
     let changed = plain(&server, "GET", "/view/notes?lines=2", Some(TOKEN), "").await;
     assert_eq!(changed.status, 200);
     assert_ne!(changed.header("etag"), Some(etag.as_str()));
@@ -896,10 +914,15 @@ async fn http_mcp_tools_enforce_token_roles_and_are_not_limited_per_store() {
     );
     let recall = call(&summarizer, "memory_recall", json!({"pattern": "first"})).await;
     assert_eq!(recall["result"]["memories"][0]["text"], "first fact");
+    let query = call(&summarizer, "memory_nap", json!({})).await;
+    let version = query["result"]["next_compression"]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let saved = call(
         &summarizer,
         "memory_nap",
-        json!({"block": "0-1", "text": "both facts"}),
+        json!({"block": "0-1", "text": "both facts", "version": version}),
     )
     .await;
     assert_eq!(saved["result"]["submission"], "saved");
@@ -929,6 +952,271 @@ async fn http_mcp_tools_enforce_token_roles_and_are_not_limited_per_store() {
     let forget = call(&admin, "memory_forget", json!({"block": "0-1"})).await;
     assert_eq!(forget["result"]["invalidated_blocks"], json!(["0-1"]));
     admin.cancel().await.unwrap();
+}
+
+fn open_memory(server: &Server, store: &str) -> OptMem<SqliteStorage> {
+    let path = server.root.path().join("memory");
+    let storage = if store.is_empty() {
+        SqliteStorage::open(&path).unwrap()
+    } else {
+        SqliteStorage::open_store(&path, store).unwrap()
+    };
+    OptMem::new(storage)
+}
+
+fn day() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2026, 10, 7).unwrap()
+}
+
+fn settle_below_top(memory: &OptMem<SqliteStorage>) {
+    loop {
+        let request = memory.next_compression(None).unwrap().unwrap();
+        if request.block.size() == 32 {
+            break;
+        }
+        memory
+            .submit_summary(request.block, &request.version, "settled")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn view_expands_missing_summaries_and_keeps_etag_stable() {
+    let server = start_with_roles(&[]).await;
+    let memory = open_memory(&server, "shrunk");
+    for i in 0..4 {
+        memory.note(day(), &format!("note {i}")).unwrap();
+    }
+    let task = memory.next_compression(None).unwrap().unwrap();
+    memory
+        .submit_summary(task.block, &task.version, "pair summary")
+        .unwrap();
+    let before = plain(
+        &server,
+        "GET",
+        "/view/shrunk?lines=2",
+        Some(SUMMARIZER_TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(before.status, 200);
+    assert!(before.body.contains("pair summary"));
+
+    memory.forget("0-1".parse().unwrap()).unwrap();
+    let view = plain(
+        &server,
+        "GET",
+        "/view/shrunk?lines=2",
+        Some(SUMMARIZER_TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(view.status, 200);
+    assert!(view.body.contains("note 0"));
+    assert!(view.body.contains("note 1"));
+    assert!(!view.body.contains("not compressed yet"));
+    assert!(!view.body.contains("Compress"));
+    let again = plain(
+        &server,
+        "GET",
+        "/view/shrunk?lines=2",
+        Some(SUMMARIZER_TOKEN),
+        "",
+    )
+    .await;
+    assert_eq!(again.body, view.body);
+    let etag = view.header("etag").expect("etag").to_owned();
+    assert_eq!(again.header("etag"), Some(etag.as_str()));
+    let auth = format!("Bearer {SUMMARIZER_TOKEN}");
+    let cached = request(
+        server.addr,
+        "GET",
+        "/view/shrunk?lines=2",
+        &server.addr.to_string(),
+        &[
+            ("Authorization", auth.as_str()),
+            ("If-None-Match", etag.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(cached.status, 304);
+    assert_eq!(cached.body, "");
+}
+
+#[tokio::test]
+async fn due_and_summary_routes_enforce_roles_versions_and_statuses() {
+    let server = start_with_roles(&[]).await;
+    let memory = open_memory(&server, "jobs");
+    for i in 0..32 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    settle_below_top(&memory);
+
+    let missing_token = plain(&server, "GET", "/due/jobs", None, "").await;
+    assert_eq!(missing_token.status, 401);
+    let agent = plain(&server, "GET", "/due/jobs", Some(TOKEN), "").await;
+    assert_eq!(agent.status, 403);
+    let due = plain(&server, "GET", "/due/jobs", Some(SUMMARIZER_TOKEN), "").await;
+    assert_eq!(due.status, 200);
+    let jobs = due.json()["jobs"].as_array().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert_eq!(job["block"], "#0-31");
+    assert_eq!(job["size"], 32);
+    assert_eq!(job["max_bytes"], 280);
+    assert!(job["version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert_eq!(job["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(job["sources"][0]["kind"], "summary");
+    assert_eq!(job["sources"][0]["block"], "0-15");
+
+    let body = json!({"block": "#0-31", "version": job["version"], "text": "all facts"});
+    let denied = plain(
+        &server,
+        "POST",
+        "/summary/jobs",
+        Some(TOKEN),
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+    let saved = plain(
+        &server,
+        "POST",
+        "/summary/jobs",
+        Some(SUMMARIZER_TOKEN),
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
+    assert_eq!(saved.json(), json!({"block": "#0-31", "status": "saved"}));
+    let repeat = plain(
+        &server,
+        "POST",
+        "/summary/jobs",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-31", "version": "old", "text": "again"}).to_string(),
+    )
+    .await;
+    assert_eq!(repeat.status, 200);
+    assert_eq!(repeat.json()["status"], "already_settled");
+    let empty_due = plain(&server, "GET", "/due/jobs", Some(SUMMARIZER_TOKEN), "").await;
+    assert_eq!(empty_due.json(), json!({"jobs": []}));
+
+    let other = open_memory(&server, "other");
+    for i in 0..4 {
+        other.note(day(), &format!("item {i}")).unwrap();
+    }
+    let due = plain(&server, "GET", "/due/other", Some(SUMMARIZER_TOKEN), "").await;
+    let job = due.json()["jobs"][0].clone();
+    assert_eq!(job["block"], "#0-1");
+    assert_eq!(job["sources"][0]["kind"], "raw");
+    for bad in [
+        json!({"block": "#0-1", "version": "wrong", "text": "ok"}),
+        json!({"block": "#0-1", "version": job["version"], "text": ""}),
+        json!({"block": "#0-1", "version": job["version"], "text": "one\ntwo"}),
+        json!({"block": "#1024-2047", "version": "v", "text": "ok"}),
+        json!({"block": "#0-0", "version": "v", "text": "ok"}),
+        json!({"block": "0-1", "version": job["version"], "text": "ok", "extra": 1}),
+    ] {
+        let answer = plain(
+            &server,
+            "POST",
+            "/summary/other",
+            Some(SUMMARIZER_TOKEN),
+            &bad.to_string(),
+        )
+        .await;
+        let expected = if bad["version"] == "wrong" { 409 } else { 400 };
+        assert_eq!(answer.status, expected, "{bad}: {answer:?}");
+        assert!(answer.json()["error"].as_str().is_some());
+    }
+    let saved = plain(
+        &server,
+        "POST",
+        "/summary/other",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-1", "version": job["version"], "text": "first pair"}).to_string(),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
+}
+
+#[tokio::test]
+async fn source_change_returns_409_and_mcp_wake_stays_ready_with_pending() {
+    let server = start_with_roles(&[]).await;
+    let memory = open_memory(&server, "stale");
+    for i in 0..32 {
+        memory.note(day(), &format!("fact {i}")).unwrap();
+    }
+    settle_below_top(&memory);
+    let due = plain(&server, "GET", "/due/stale", Some(SUMMARIZER_TOKEN), "").await;
+    let job = due.json()["jobs"][0].clone();
+    assert_eq!(job["block"], "#0-31");
+    let old_version = job["version"].as_str().unwrap().to_owned();
+
+    memory.forget("16-31".parse().unwrap()).unwrap();
+    let rebuilt = memory
+        .due_jobs()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.block == "16-31".parse().unwrap())
+        .unwrap();
+    memory
+        .submit_summary(
+            "16-31".parse().unwrap(),
+            &rebuilt.version,
+            "different second half",
+        )
+        .unwrap();
+
+    let stale = plain(
+        &server,
+        "POST",
+        "/summary/stale",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-31", "version": old_version, "text": "stale"}).to_string(),
+    )
+    .await;
+    assert_eq!(stale.status, 409);
+    assert!(stale.json()["error"].as_str().is_some());
+
+    let mcp = connect_to(server.addr, "/mcp/stale", SUMMARIZER_TOKEN).await;
+    let wake = call(&mcp, "memory_wake", json!({})).await;
+    assert_eq!(wake["result"]["state"], "ready");
+    assert_eq!(wake["result"]["awake"], true);
+    let pending = wake["result"]["next_compression"].clone();
+    assert_eq!(pending["block"], "0-31");
+    assert_ne!(pending["version"], old_version);
+    let refused = call_raw(
+        &mcp,
+        "memory_nap",
+        json!({"block": "0-31", "text": "stale", "version": old_version}),
+    )
+    .await;
+    assert_eq!(refused.is_error, Some(true));
+    let data = refused.structured_content.unwrap();
+    assert_eq!(data["error"]["code"], "invalid_memory_operation");
+    assert!(data["error"]["message"].as_str().unwrap().contains("0-31"));
+    let saved = call(
+        &mcp,
+        "memory_nap",
+        json!({"block": "0-31", "text": "all facts", "version": pending["version"]}),
+    )
+    .await;
+    assert_eq!(saved["result"]["submission"], "saved");
+    mcp.cancel().await.unwrap();
+
+    let repeat = plain(
+        &server,
+        "POST",
+        "/summary/stale",
+        Some(SUMMARIZER_TOKEN),
+        &json!({"block": "#0-31", "version": old_version, "text": "again"}).to_string(),
+    )
+    .await;
+    assert_eq!(repeat.status, 200);
+    assert_eq!(repeat.json()["status"], "already_settled");
 }
 
 #[tokio::test]

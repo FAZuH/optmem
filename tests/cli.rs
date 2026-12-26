@@ -219,7 +219,7 @@ fn printed_command_uses_memo_on_path_and_quotes_the_directory_override() {
 }
 
 #[test]
-fn cli_paging_refuses_missing_summaries_and_uses_snapshot() {
+fn cli_paging_expands_missing_summaries_and_uses_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     run(temp.path(), &["init"]);
     let source = temp.path().join("seed.txt");
@@ -231,25 +231,26 @@ fn cli_paging_refuses_missing_summaries_and_uses_snapshot() {
             .success()
     );
     run(temp.path(), &["config", "WAKE_LINES=4", "PART_LINES=2"]);
-    let result = run(temp.path(), &["wake"]);
-    assert!(!result.status.success());
-    assert!(stdout(&result).contains("Cannot wake"));
-    for id in ["0-1", "2-3", "4-5", "6-7", "0-3", "4-7", "0-7"] {
-        assert!(run(temp.path(), &["nap", id, "settled"]).status.success());
-    }
     let first = run(temp.path(), &["wake"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(stdout(&first).contains("memory 0"));
+    assert!(!stdout(&first).contains("Cannot wake"));
     assert!(stdout(&first).contains("wake 2 8"));
     assert!(!stdout(&first).contains("You are awake."));
     run(temp.path(), &["note", "arrived between pages"]);
     let second = run(temp.path(), &["wake", "2", "8"]);
-    assert!(second.status.success());
-    assert!(stdout(&second).ends_with("You are awake.\n"));
+    assert!(second.status.success(), "{}", stderr(&second));
     assert!(!stdout(&second).contains("arrived between pages"));
-    assert!(!run(temp.path(), &["wake", "3", "8"]).status.success());
+    for id in ["0-1", "2-3", "4-5", "6-7", "0-3", "4-7", "0-7"] {
+        assert!(run(temp.path(), &["nap", id, "settled"]).status.success());
+    }
+    let settled = run(temp.path(), &["wake"]);
+    assert!(settled.status.success(), "{}", stderr(&settled));
+    assert!(!stdout(&settled).contains("Cannot wake"));
 }
 
 #[test]
-fn saved_note_is_acknowledged_even_if_next_prompt_is_corrupt() {
+fn note_survives_a_corrupt_summary_and_offers_to_rebuild_it() {
     let temp = tempfile::tempdir().unwrap();
     run(temp.path(), &["init"]);
     let memory = open(temp.path());
@@ -266,16 +267,18 @@ fn saved_note_is_acknowledged_even_if_next_prompt_is_corrupt() {
         if request.block.size() == 32 {
             break;
         }
-        memory.submit_summary(request.block, "settled").unwrap();
+        memory
+            .submit_summary(request.block, &request.version, "settled")
+            .unwrap();
     }
     rusqlite::Connection::open(temp.path().join("optmem.db"))
         .unwrap()
         .execute("UPDATE summaries SET text = '' WHERE size = 16", [])
         .unwrap();
     let result = run(temp.path(), &["note", "this was still saved"]);
-    assert!(!result.status.success());
+    assert!(result.status.success(), "{}", stderr(&result));
     assert!(stdout(&result).contains("Saved as #32."));
-    assert!(stderr(&result).contains("forget 0-15"));
+    assert!(stdout(&result).contains("Compress memories #0-15"));
     assert_eq!(memory.len().unwrap(), 33);
 }
 

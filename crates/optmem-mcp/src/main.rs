@@ -21,8 +21,11 @@ use axum::{
 };
 use chrono::Local;
 use clap::{Parser, ValueEnum};
-use optmem::{Error, Memory, OptMem, instructions, settings::AppSettings, storage::SqliteStorage};
-use optmem_agent::{MemoryTools, ToolPolicy, tool_definitions};
+use optmem::{
+    Block, Error, Memory, OptMem, SummaryStatus, instructions, settings::AppSettings,
+    storage::SqliteStorage,
+};
+use optmem_agent::{MemoryTools, ToolPolicy, tool_definitions, types::MemoryNode};
 use optmem_mcp::INSTRUCTIONS;
 use rmcp::{
     RoleServer, ServerHandler, ServiceExt,
@@ -398,6 +401,34 @@ struct NoteRequest {
     text: String,
 }
 
+#[derive(Serialize)]
+struct DueBody {
+    jobs: Vec<DueJobJson>,
+}
+
+#[derive(Serialize)]
+struct DueJobJson {
+    block: String,
+    size: u64,
+    sources: Vec<MemoryNode>,
+    max_bytes: usize,
+    version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SummaryRequest {
+    block: String,
+    version: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct SummaryBody {
+    block: String,
+    status: &'static str,
+}
+
 async fn serve_stdio(tools: MemoryTools<SqliteStorage>) -> Result<(), Box<dyn std::error::Error>> {
     let service = optmem_mcp::OptMemServer::new(tools).serve(stdio()).await?;
     let cancellation = service.cancellation_token();
@@ -457,6 +488,8 @@ async fn serve_http(cli: Cli, mut context: HttpContext) -> Result<(), Box<dyn st
         .route("/note/{*store}", post(note_route))
         .route("/recall/{*store}", get(recall_route))
         .route("/view/{*store}", get(view_route))
+        .route("/due/{*store}", get(due_route))
+        .route("/summary/{*store}", post(summary_route))
         .layer(middleware::from_fn_with_state(context.clone(), bind_store))
         .layer(middleware::from_fn_with_state(
             context.clone(),
@@ -650,12 +683,14 @@ async fn require_plain_host(
 }
 
 fn is_plain_path(path: &str) -> bool {
-    ["/note", "/recall", "/view"].iter().any(|prefix| {
-        path == *prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    ["/note", "/recall", "/view", "/due", "/summary"]
+        .iter()
+        .any(|prefix| {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 async fn bind_store(_state: State<HttpContext>, mut request: Request, next: Next) -> Response {
@@ -680,9 +715,16 @@ fn store_from_path(path: &str) -> Result<Option<String>, String> {
     if path == "/mcp" {
         return Ok(Some(String::new()));
     }
-    let rest = ["/mcp/", "/note/", "/recall/", "/view/"]
-        .iter()
-        .find_map(|prefix| path.strip_prefix(prefix));
+    let rest = [
+        "/mcp/",
+        "/note/",
+        "/recall/",
+        "/view/",
+        "/due/",
+        "/summary/",
+    ]
+    .iter()
+    .find_map(|prefix| path.strip_prefix(prefix));
     let Some(rest) = rest else {
         return Ok(None);
     };
@@ -904,6 +946,131 @@ async fn view_route(
         response.headers_mut().insert(header::ETAG, tag);
     }
     response
+}
+
+async fn due_route(
+    State(context): State<HttpContext>,
+    Extension(access): Extension<Access>,
+    Extension(binding): Extension<StoreBinding>,
+) -> Response {
+    if !policy_for(access, context.flags).allow_submit {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "this token role cannot read summary jobs",
+        );
+    }
+    let store = binding.name;
+    let result = tokio::task::spawn_blocking(move || -> Result<DueBody, Error> {
+        let memory = context.stores.memory(&store)?;
+        let jobs = memory.due_jobs()?;
+        Ok(DueBody {
+            jobs: jobs
+                .into_iter()
+                .map(|job| DueJobJson {
+                    block: format!("#{}", job.block),
+                    size: job.block.size(),
+                    sources: job.sources.into_iter().map(MemoryNode::from).collect(),
+                    max_bytes: job.max_bytes,
+                    version: job.version,
+                })
+                .collect(),
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => json_response(StatusCode::OK, &body),
+        Ok(Err(Error::Invalid(message))) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("memory worker failed: {error}"),
+        ),
+    }
+}
+
+async fn summary_route(
+    State(context): State<HttpContext>,
+    Extension(access): Extension<Access>,
+    Extension(binding): Extension<StoreBinding>,
+    request: Request,
+) -> Response {
+    if !policy_for(access, context.flags).allow_submit {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "this token role cannot submit summaries",
+        );
+    }
+    let body = match body::to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("could not read request body: {error}"),
+            );
+        }
+    };
+    let payload: SummaryRequest = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON body: {error}"),
+            );
+        }
+    };
+    let block = match parse_http_block(&payload.block) {
+        Ok(block) => block,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+    let label = format!("#{block}");
+    let store = binding.name;
+    let version = payload.version;
+    let text = payload.text;
+    let result = tokio::task::spawn_blocking(move || -> Result<SummaryStatus, Error> {
+        let memory = context.stores.memory(&store)?;
+        let status = memory.submit_summary(block, &version, &text)?;
+        if status == SummaryStatus::Saved {
+            context.stores.refresh(&memory);
+        }
+        Ok(status)
+    })
+    .await;
+    match result {
+        Ok(Ok(SummaryStatus::Saved)) => json_response(
+            StatusCode::OK,
+            &SummaryBody {
+                block: label,
+                status: "saved",
+            },
+        ),
+        Ok(Ok(SummaryStatus::AlreadySettled)) => json_response(
+            StatusCode::OK,
+            &SummaryBody {
+                block: label,
+                status: "already_settled",
+            },
+        ),
+        Ok(Ok(SummaryStatus::NothingPending)) => {
+            json_error(StatusCode::BAD_REQUEST, "nothing is waiting for a summary")
+        }
+        Ok(Err(error @ Error::StaleVersion { .. })) => {
+            json_error(StatusCode::CONFLICT, error.to_string())
+        }
+        Ok(Err(Error::Invalid(message))) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error @ Error::WrongBlock { .. })) => {
+            json_error(StatusCode::BAD_REQUEST, error.to_string())
+        }
+        Ok(Err(error)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("memory worker failed: {error}"),
+        ),
+    }
+}
+
+fn parse_http_block(value: &str) -> Result<Block, String> {
+    let value = value.strip_prefix('#').unwrap_or(value);
+    value.parse::<Block>().map_err(|error| error.to_string())
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {

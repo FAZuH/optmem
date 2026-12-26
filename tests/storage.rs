@@ -27,7 +27,9 @@ fn database(dir: &Path) -> rusqlite::Connection {
 }
 fn settle(memory: &OptMem<SqliteStorage>) {
     while let Some(request) = memory.next_compression(None).unwrap() {
-        memory.submit_summary(request.block, "settled").unwrap();
+        memory
+            .submit_summary(request.block, &request.version, "settled")
+            .unwrap();
     }
 }
 
@@ -55,8 +57,9 @@ fn notes_summaries_and_sizes_survive_reopening() {
     let memory = store(temp.path());
     memory.note(day(), "reunião com João").unwrap();
     memory.note(day(), "second note").unwrap();
+    let version = memory.current_version(block("0-1")).unwrap().unwrap();
     memory
-        .submit_summary(block("0-1"), "summary of both")
+        .submit_summary(block("0-1"), &version, "summary of both")
         .unwrap();
     memory
         .configure(&[(ConfigKey::WakeLines, Some(7))])
@@ -257,7 +260,7 @@ fn forget_never_touches_notes() {
 }
 
 #[test]
-fn a_blank_summary_reports_a_recoverable_block() {
+fn a_blank_summary_expands_to_its_notes_and_can_be_rebuilt() {
     let temp = tempfile::tempdir().unwrap();
     let memory = store(temp.path());
     for i in 0..4 {
@@ -274,13 +277,33 @@ fn a_blank_summary_reports_a_recoverable_block() {
         )
         .unwrap();
 
-    let error = memory.wake(1, None).unwrap_err();
-
-    assert!(matches!(error, Error::CorruptSummary { block: b, .. } if b == block("0-1")));
-    assert!(error.to_string().contains("forget 0-1"));
-    memory.forget(block("0-1")).unwrap();
-    settle(&memory);
-    assert!(memory.wake(1, None).is_ok());
+    let view = memory.view(None).unwrap();
+    assert!(view.contains("item 0") && view.contains("item 1"));
+    assert!(!view.contains("not compressed yet"));
+    assert!(matches!(
+        memory.wake(1, None).unwrap(),
+        optmem::Wake::Ready(_)
+    ));
+    assert!(matches!(
+        memory.zoom(block("0-3")),
+        Err(Error::CorruptSummary { block: b, .. }) if b == block("0-1")
+    ));
+    let job = memory
+        .due_jobs()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.block == block("0-1"))
+        .unwrap();
+    assert_eq!(
+        memory
+            .submit_summary(block("0-1"), &job.version, "rebuilt pair")
+            .unwrap(),
+        optmem::SummaryStatus::Saved
+    );
+    assert!(matches!(
+        memory.wake(1, None).unwrap(),
+        optmem::Wake::Ready(_)
+    ));
 }
 
 #[test]
@@ -301,28 +324,96 @@ fn a_missing_note_is_reported_as_corrupt() {
 }
 
 #[test]
-fn corrupt_half_prevents_large_summary_submission() {
+fn corrupt_half_is_listed_for_rebuilding_instead_of_blocking_large_summaries() {
     let temp = tempfile::tempdir().unwrap();
     let memory = store(temp.path());
     for i in 0..32 {
         memory.note(day(), &format!("item {i}")).unwrap();
     }
     while memory.next_compression(None).unwrap().unwrap().block != block("0-31") {
-        let next = memory.next_compression(None).unwrap().unwrap().block;
-        memory.submit_summary(next, "settled").unwrap();
+        let request = memory.next_compression(None).unwrap().unwrap();
+        memory
+            .submit_summary(request.block, &request.version, "settled")
+            .unwrap();
     }
     database(temp.path())
         .execute("UPDATE summaries SET text = '' WHERE size = 16", [])
         .unwrap();
 
+    let request = memory.next_compression(None).unwrap().unwrap();
+    assert_eq!(request.block, block("0-15"));
+    let jobs = memory.due_jobs().unwrap();
+    assert!(jobs.iter().all(|job| job.block != block("0-31")));
     assert!(matches!(
-        memory.next_compression(None),
-        Err(Error::CorruptSummary { .. })
+        memory.submit_summary(block("0-31"), "wrong", "bad parent"),
+        Err(Error::WrongBlock { .. })
     ));
-    assert!(matches!(
-        memory.submit_summary(block("0-31"), "bad parent"),
-        Err(Error::CorruptSummary { .. })
-    ));
+    let mut tx = memory.storage().transaction().unwrap();
+    assert_eq!(tx.summary_count(32).unwrap(), 0);
+}
+
+#[test]
+fn stale_version_after_source_change_is_refused_in_the_write_transaction() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    for i in 0..4 {
+        memory.note(day(), &format!("item {i}")).unwrap();
+    }
+    let job = memory
+        .due_jobs()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.block == block("0-1"))
+        .unwrap();
+    database(temp.path())
+        .execute("UPDATE notes SET text = 'edited item' WHERE id = 0", [])
+        .unwrap();
+
+    let error = memory
+        .submit_summary(block("0-1"), &job.version, "stale summary")
+        .unwrap_err();
+
+    assert!(matches!(error, Error::StaleVersion { .. }), "{error:?}");
+    let mut tx = memory.storage().transaction().unwrap();
+    assert!(tx.read_summary(block("0-1")).unwrap().is_none());
+}
+
+#[test]
+fn stale_version_after_forget_and_rebuild_is_refused_from_another_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let memory = store(temp.path());
+    for i in 0..32 {
+        memory.note(day(), &format!("item {i}")).unwrap();
+    }
+    while memory.next_compression(None).unwrap().unwrap().block != block("0-31") {
+        let request = memory.next_compression(None).unwrap().unwrap();
+        memory
+            .submit_summary(request.block, &request.version, "settled")
+            .unwrap();
+    }
+    let job = memory
+        .due_jobs()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.block == block("0-31"))
+        .unwrap();
+    let other = OptMem::new(SqliteStorage::open(temp.path()).unwrap());
+    other.forget(block("16-31")).unwrap();
+    let rebuilt = other
+        .due_jobs()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.block == block("16-31"))
+        .unwrap();
+    other
+        .submit_summary(block("16-31"), &rebuilt.version, "different second half")
+        .unwrap();
+
+    let error = memory
+        .submit_summary(block("0-31"), &job.version, "stale parent")
+        .unwrap_err();
+
+    assert!(matches!(error, Error::StaleVersion { .. }), "{error:?}");
     let mut tx = memory.storage().transaction().unwrap();
     assert_eq!(tx.summary_count(32).unwrap(), 0);
 }

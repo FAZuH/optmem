@@ -244,8 +244,12 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
         }
         Command::Nap { block, text } => {
             if let (Some(block), Some(text)) = (block, text) {
+                let version = memory
+                    .current_version(block)
+                    .map_err(|e| recovery(e, &me))?
+                    .unwrap_or_default();
                 match memory
-                    .submit_summary(block, &text)
+                    .submit_summary(block, &version, &text)
                     .map_err(|e| recovery(e, &me))?
                 {
                     SummaryStatus::Saved => writeln!(out, "{block} saved.").unwrap(),
@@ -272,10 +276,8 @@ fn run(cli: Cli, out: &mut String) -> Result<bool> {
         }
         Command::Wake { part, snapshot } => {
             match memory.wake(part, snapshot).map_err(|e| recovery(e, &me))? {
-                Wake::NeedsCompression { missing, request } => {
-                    writeln!(out, "Cannot wake: the memory context needs #{missing}, which is not compressed yet.\nDo the {} below, then run {me} wake again.\n", plural(request.remaining + 1, "compression")).unwrap();
-                    prompt(out, &request, &me);
-                    return Ok(false);
+                Wake::NeedsCompression { .. } => {
+                    unreachable!("wake expands missing summaries instead of refusing")
                 }
                 Wake::Ready(page) => {
                     if page.snapshot == 0 {
